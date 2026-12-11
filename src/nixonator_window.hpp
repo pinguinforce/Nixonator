@@ -122,6 +122,7 @@ private:
     Gtk::Label current_version_label_;
     Gtk::Button generation_switch_button_{"Geselecteerde generatie switchen"};
     Gtk::Button generation_boot_button_{"Geselecteerde generatie booten"};
+    Gtk::Button generation_delete_button_{"Geselecteerde generatie verwijderen"};
     Gtk::Label* generations_info_label_ = nullptr;
     Gtk::Label* generations_version_title_label_ = nullptr;
     Gtk::Button* generations_refresh_button_ = nullptr;
@@ -235,7 +236,9 @@ private:
     // Process state
     GPid child_pid_ = 0;
     Glib::RefPtr<Glib::IOChannel> child_channel_;
+    Glib::RefPtr<Glib::IOChannel> child_err_channel_;
     sigc::connection io_connection_;
+    sigc::connection io_err_connection_;
     sigc::connection child_watch_connection_;
     bool command_running_ = false;
     std::string current_task_name_;
@@ -340,8 +343,10 @@ private:
 
         generation_switch_button_.signal_clicked().connect([this]() { on_activate_selected_generation("switch"); });
         generation_boot_button_.signal_clicked().connect([this]() { on_activate_selected_generation("boot"); });
+        generation_delete_button_.signal_clicked().connect(sigc::mem_fun(*this, &NixonatorWindow::on_delete_selected_generation));
         bottom->pack_start(generation_switch_button_, Gtk::PACK_SHRINK);
         bottom->pack_start(generation_boot_button_, Gtk::PACK_SHRINK);
+        bottom->pack_start(generation_delete_button_, Gtk::PACK_SHRINK);
 
         gen_count_label_.set_xalign(1.0f);
         bottom->pack_end(gen_count_label_, Gtk::PACK_SHRINK);
@@ -1315,6 +1320,7 @@ private:
         if (generations_refresh_button_) generations_refresh_button_->set_label(tr("Vernieuwen", "Refresh"));
         generation_switch_button_.set_label(tr("Geselecteerde generatie switchen", "Switch selected generation"));
         generation_boot_button_.set_label(tr("Geselecteerde generatie booten", "Boot selected generation"));
+        generation_delete_button_.set_label(tr("Geselecteerde generatie verwijderen", "Delete selected generation"));
         if (generations_note_label_) generations_note_label_->set_text(tr("Selecteer een generatie in de lijst en kies daarna 'switch' (nu activeren) of 'boot' (bij volgende herstart).", "Select a generation in the list, then choose 'switch' (activate now) or 'boot' (activate on next reboot)."));
         if (auto* c0 = gen_tree_.get_column(0)) c0->set_title(tr("Generatie", "Generation"));
         if (auto* c1 = gen_tree_.get_column(1)) c1->set_title(tr("Datum", "Date"));
@@ -2007,6 +2013,71 @@ private:
         return true;
     }
 
+    void on_delete_selected_generation() {
+        if (command_running_) return;
+
+        int generation = 0;
+        std::string sel_error;
+        if (!get_selected_generation(generation, sel_error)) {
+            show_error(tr("Geen generatie geselecteerd", "No generation selected"), sel_error);
+            return;
+        }
+
+        // Voorkom verwijderen van de actieve generatie.
+        int active_generation = -1;
+        for (auto it = gen_store_->children().begin(); it != gen_store_->children().end(); ++it) {
+            auto row = *it;
+            if (row[gen_columns_.weight] == 700) {
+                active_generation = row[gen_columns_.number];
+                break;
+            }
+        }
+        if (active_generation == generation) {
+            show_error(tr("Actieve generatie kan niet verwijderd worden", "Active generation cannot be deleted"),
+                       tr("De geselecteerde generatie is momenteel actief. Schakel eerst naar een andere generatie of start daarvan op.",
+                          "The selected generation is currently active. Switch to another generation or boot it first."));
+            return;
+        }
+
+        const std::string nix_env = find_program("nix-env");
+        if (nix_env.empty()) {
+            show_error(tr("nix-env niet gevonden", "nix-env not found"),
+                       tr("Het commando 'nix-env' is niet gevonden. Kan de geselecteerde generatie niet verwijderen.",
+                          "The command 'nix-env' was not found. Cannot delete the selected generation."));
+            return;
+        }
+
+        std::ostringstream confirm_msg;
+        confirm_msg << tr("Generatie: ", "Generation: ") << generation << "\n\n"
+                    << tr("Dit verwijdert alleen de geselecteerde systeemgeneratie uit het Nix-profiel.\n", "This only deletes the selected system generation from the Nix profile.\n")
+                    << tr("Wil je doorgaan?", "Do you want to continue?");
+        if (!confirm(tr("Geselecteerde generatie verwijderen?", "Delete selected generation?"), confirm_msg.str())) {
+            return;
+        }
+        if (!confirm(tr("Weet je het zeker?", "Are you sure?"),
+                     tr("Deze actie kan niet ongedaan worden gemaakt. De geselecteerde generatie wordt verwijderd.\n\nWeet je zeker dat je wilt doorgaan?",
+                        "This action cannot be undone. The selected generation will be deleted.\n\nAre you sure you want to continue?"))) {
+            return;
+        }
+
+        std::string sudo_password;
+        bool needs_pw = sudo_needs_password();
+        if (needs_pw) {
+            if (!prompt_sudo_password(sudo_password)) {
+                set_status(tr("Geannuleerd.", "Cancelled."));
+                return;
+            }
+        }
+
+        // Verwijder specifieke generatie uit het systeemprofiel.
+        std::vector<std::string> base_cmd = {nix_env, "--delete-generations", std::to_string(generation), "-p", "/nix/var/nix/profiles/system"};
+        std::vector<std::string> full_cmd = wrap_with_sudo(base_cmd, needs_pw, !needs_pw);
+
+        main_notebook_.set_current_page(0);
+        system_notebook_.set_current_page(1); // toon uitvoer op Rebuild-tab
+        start_command(full_cmd, tr("Generatie verwijderen (", "Delete generation (") + std::to_string(generation) + ")", ActiveTask::Rebuild, true, needs_pw, sudo_password);
+    }
+
     void on_activate_selected_generation(const std::string& action) {
         if (command_running_) return;
 
@@ -2188,30 +2259,30 @@ private:
         current_task_name_ = task_name;
         refresh_generations_after_task_ = refresh_after;
 
-        // Merge stderr into stdout via shell for simple live output.
-        std::string shell_cmd = join_command(cmd) + " 2>&1";
-        std::vector<char*> shargv;
-        shargv.push_back(const_cast<char*>("/bin/sh"));
-        shargv.push_back(const_cast<char*>("-c"));
-        shargv.push_back(const_cast<char*>(shell_cmd.c_str()));
-        shargv.push_back(nullptr);
+        // Voer direct uit (geen extra /bin/sh wrapper). Dit voorkomt quoting-/shell issues
+        // en laat sudo -S betrouwbaar het wachtwoord via stdin lezen.
+        std::vector<char*> argv;
+        argv.reserve(cmd.size() + 1);
+        for (const auto& part : cmd) argv.push_back(const_cast<char*>(part.c_str()));
+        argv.push_back(nullptr);
 
         GError* error = nullptr;
         gint std_in_fd = -1;
         gint std_out_fd = -1;
+        gint std_err_fd = -1;
         GPid pid = 0;
 
         gboolean ok = g_spawn_async_with_pipes(
             nullptr,
-            shargv.data(),
+            argv.data(),
             nullptr,
-            static_cast<GSpawnFlags>(G_SPAWN_DO_NOT_REAP_CHILD),
+            static_cast<GSpawnFlags>(G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_SEARCH_PATH),
             nullptr,
             nullptr,
             &pid,
             &std_in_fd,
             &std_out_fd,
-            nullptr,
+            &std_err_fd,
             &error
         );
 
@@ -2249,17 +2320,30 @@ private:
                 }
             }
             ::close(std_in_fd);
+            std_in_fd = -1;
         }
 
-        child_channel_ = Glib::IOChannel::create_from_fd(std_out_fd);
-        child_channel_->set_encoding(); // binary
-        child_channel_->set_buffered(false);
-
-        io_connection_ = Glib::signal_io().connect(
-            sigc::mem_fun(*this, &NixonatorWindow::on_child_output),
-            child_channel_,
-            Glib::IO_IN | Glib::IO_HUP | Glib::IO_ERR
-        );
+        // Merge stderr into stdout stream by reading both fds into the same output buffer.
+        if (std_out_fd >= 0) {
+            child_channel_ = Glib::IOChannel::create_from_fd(std_out_fd);
+            child_channel_->set_encoding(); // binary
+            child_channel_->set_buffered(false);
+            io_connection_ = Glib::signal_io().connect(
+                sigc::mem_fun(*this, &NixonatorWindow::on_child_output),
+                child_channel_,
+                Glib::IO_IN | Glib::IO_HUP | Glib::IO_ERR
+            );
+        }
+        if (std_err_fd >= 0) {
+            child_err_channel_ = Glib::IOChannel::create_from_fd(std_err_fd);
+            child_err_channel_->set_encoding(); // binary
+            child_err_channel_->set_buffered(false);
+            io_err_connection_ = Glib::signal_io().connect(
+                sigc::mem_fun(*this, &NixonatorWindow::on_child_error_output),
+                child_err_channel_,
+                Glib::IO_IN | Glib::IO_HUP | Glib::IO_ERR
+            );
+        }
 
         child_watch_connection_ = Glib::signal_child_watch().connect(
             sigc::mem_fun(*this, &NixonatorWindow::on_child_exit),
@@ -2293,6 +2377,34 @@ private:
             return true;
         }
 
+        return true;
+    }
+
+    bool on_child_error_output(Glib::IOCondition cond) {
+        if (!child_err_channel_) return false;
+
+        if (cond & (Glib::IO_IN | Glib::IO_HUP | Glib::IO_ERR)) {
+            gchar buf[4096];
+            gsize bytes_read = 0;
+            GError* error = nullptr;
+            GIOStatus status = g_io_channel_read_chars(child_err_channel_->gobj(), buf, sizeof(buf) - 1, &bytes_read, &error);
+            if (bytes_read > 0) {
+                buf[bytes_read] = '\0';
+                append_output(Glib::ustring(buf, buf + bytes_read));
+            }
+            if (status == G_IO_STATUS_ERROR) {
+                if (error) {
+                    append_output(Glib::ustring("\n[Leesfout stderr: ") + error->message + "]\n");
+                    g_error_free(error);
+                }
+                return false;
+            }
+            if (status == G_IO_STATUS_EOF) {
+                return false;
+            }
+            if (error) g_error_free(error);
+            return true;
+        }
         return true;
     }
 
@@ -2367,34 +2479,39 @@ private:
     }
 
     void drain_child_output() {
-        if (!child_channel_) return;
-        while (true) {
-            gchar buf[4096];
-            gsize bytes_read = 0;
-            GError* error = nullptr;
-            GIOStatus st = g_io_channel_read_chars(child_channel_->gobj(), buf, sizeof(buf) - 1, &bytes_read, &error);
-            if (bytes_read > 0) {
-                buf[bytes_read] = '\0';
-                append_output(Glib::ustring(buf, buf + bytes_read));
+        auto drain_one = [this](Glib::RefPtr<Glib::IOChannel>& ch) {
+            if (!ch) return;
+            while (true) {
+                gchar buf[4096];
+                gsize bytes_read = 0;
+                GError* error = nullptr;
+                GIOStatus st = g_io_channel_read_chars(ch->gobj(), buf, sizeof(buf) - 1, &bytes_read, &error);
+                if (bytes_read > 0) {
+                    buf[bytes_read] = '\0';
+                    append_output(Glib::ustring(buf, buf + bytes_read));
+                }
+                if (error) g_error_free(error);
+                if (st == G_IO_STATUS_EOF || st == G_IO_STATUS_ERROR || bytes_read == 0) {
+                    break;
+                }
             }
-            if (error) g_error_free(error);
-            if (st == G_IO_STATUS_EOF || st == G_IO_STATUS_ERROR || bytes_read == 0) {
-                break;
-            }
-        }
+        };
+        drain_one(child_channel_);
+        drain_one(child_err_channel_);
     }
 
     void cleanup_child_io() {
         if (io_connection_.connected()) {
             io_connection_.disconnect();
         }
+        if (io_err_connection_.connected()) {
+            io_err_connection_.disconnect();
+        }
         if (child_channel_) {
-            try {
-                // Glib::IOChannel API verschilt per glibmm-versie; reset is voldoende.
-                child_channel_.reset();
-            } catch (...) {
-                // ignore
-            }
+            try { child_channel_.reset(); } catch (...) {}
+        }
+        if (child_err_channel_) {
+            try { child_err_channel_.reset(); } catch (...) {}
         }
     }
 
@@ -2503,6 +2620,7 @@ private:
         flake_entry_.set_sensitive((!running) && opt_flake_.get_active());
         generation_switch_button_.set_sensitive(!running);
         generation_boot_button_.set_sensitive(!running);
+        generation_delete_button_.set_sensitive(!running);
 
         cleanup_button_.set_sensitive(!running);
         cleanup_cancel_button_.set_sensitive(running);

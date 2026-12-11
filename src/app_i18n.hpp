@@ -55,6 +55,15 @@ inline AppLanguage app_language_from_code(const std::string& code) {
 
 namespace i18n_detail {
 static const std::unordered_map<std::string,std::string> de_map = {
+        {"Delete selected generation", "Ausgewählte Generation löschen"},
+        {"Active generation cannot be deleted", "Aktive Generation kann nicht gelöscht werden"},
+        {"The selected generation is currently active. Switch to another generation or boot it first.", "Die ausgewählte Generation ist derzeit aktiv. Wechsle zuerst zu einer anderen Generation oder boote sie."},
+        {"The command 'nix-env' was not found. Cannot delete the selected generation.", "Der Befehl 'nix-env' wurde nicht gefunden. Die ausgewählte Generation kann nicht gelöscht werden."},
+        {"This only deletes the selected system generation from the Nix profile.\n", "Dadurch wird nur die ausgewählte Systemgeneration aus dem Nix-Profil gelöscht.\n"},
+        {"Delete selected generation?", "Ausgewählte Generation löschen?"},
+        {"This action cannot be undone. The selected generation will be deleted.\n\nAre you sure you want to continue?", "Diese Aktion kann nicht rückgängig gemacht werden. Die ausgewählte Generation wird gelöscht.\n\nBist du sicher, dass du fortfahren möchtest?"},
+        {"Delete generation (", "Generation löschen ("},
+
         {"Copyright (c) 2026 - 2027", "Copyright (c) 2026 - 2027"},
 
         {"System cleanup skipped.", "Systembereinigung übersprungen."},
@@ -265,6 +274,15 @@ static const std::unordered_map<std::string,std::string> de_map = {
     };
 
 static const std::unordered_map<std::string,std::string> es_map = {
+        {"Delete selected generation", "Eliminar generación seleccionada"},
+        {"Active generation cannot be deleted", "La generación activa no se puede eliminar"},
+        {"The selected generation is currently active. Switch to another generation or boot it first.", "La generación seleccionada está activa actualmente. Cambia a otra generación o iníciala primero."},
+        {"The command 'nix-env' was not found. Cannot delete the selected generation.", "No se encontró el comando 'nix-env'. No se puede eliminar la generación seleccionada."},
+        {"This only deletes the selected system generation from the Nix profile.\n", "Esto solo elimina la generación del sistema seleccionada del perfil de Nix.\n"},
+        {"Delete selected generation?", "¿Eliminar generación seleccionada?"},
+        {"This action cannot be undone. The selected generation will be deleted.\n\nAre you sure you want to continue?", "Esta acción no se puede deshacer. Se eliminará la generación seleccionada.\n\n¿Seguro que quieres continuar?"},
+        {"Delete generation (", "Eliminar generación ("},
+
         {"Copyright (c) 2026 - 2027", "Copyright (c) 2026 - 2027"},
 
         {"System cleanup skipped.", "Limpieza del sistema omitida."},
@@ -476,6 +494,15 @@ static const std::unordered_map<std::string,std::string> es_map = {
     };
 
 static const std::unordered_map<std::string,std::string> it_map = {
+        {"Delete selected generation", "Elimina generazione selezionata"},
+        {"Active generation cannot be deleted", "La generazione attiva non può essere eliminata"},
+        {"The selected generation is currently active. Switch to another generation or boot it first.", "La generazione selezionata è attualmente attiva. Passa prima a un'altra generazione o avviala."},
+        {"The command 'nix-env' was not found. Cannot delete the selected generation.", "Il comando 'nix-env' non è stato trovato. Impossibile eliminare la generazione selezionata."},
+        {"This only deletes the selected system generation from the Nix profile.\n", "Questo elimina solo la generazione di sistema selezionata dal profilo Nix.\n"},
+        {"Delete selected generation?", "Eliminare la generazione selezionata?"},
+        {"This action cannot be undone. The selected generation will be deleted.\n\nAre you sure you want to continue?", "Questa azione non può essere annullata. La generazione selezionata verrà eliminata.\n\nSei sicuro di voler continuare?"},
+        {"Delete generation (", "Elimina generazione ("},
+
         {"Copyright (c) 2026 - 2027", "Copyright (c) 2026 - 2027"},
 
         {"System cleanup skipped.", "Pulizia del sistema saltata."},
@@ -687,6 +714,15 @@ static const std::unordered_map<std::string,std::string> it_map = {
     };
 
 static const std::unordered_map<std::string,std::string> tr_map = {
+        {"Delete selected generation", "Seçili nesli sil"},
+        {"Active generation cannot be deleted", "Etkin nesil silinemez"},
+        {"The selected generation is currently active. Switch to another generation or boot it first.", "Seçili nesil şu anda etkin. Önce başka bir nesle geçin veya onu önyükleyin."},
+        {"The command 'nix-env' was not found. Cannot delete the selected generation.", "'nix-env' komutu bulunamadı. Seçili nesil silinemiyor."},
+        {"This only deletes the selected system generation from the Nix profile.\n", "Bu yalnızca seçili sistem neslini Nix profilinden siler.\n"},
+        {"Delete selected generation?", "Seçili nesil silinsin mi?"},
+        {"This action cannot be undone. The selected generation will be deleted.\n\nAre you sure you want to continue?", "Bu işlem geri alınamaz. Seçili nesil silinecek.\n\nDevam etmek istediğinizden emin misiniz?"},
+        {"Delete generation (", "Nesli sil ("},
+
         {"Copyright (c) 2026 - 2027", "Copyright (c) 2026 - 2027"},
 
         {"System cleanup skipped.", "Sistem temizliği atlandı."},
@@ -904,6 +940,15 @@ static const std::unordered_map<std::string,std::string> tr_map = {
     };
 
 static const std::unordered_map<std::string,std::string> fr_map = {
+        {"Delete selected generation", "Supprimer la génération sélectionnée"},
+        {"Active generation cannot be deleted", "La génération active ne peut pas être supprimée"},
+        {"The selected generation is currently active. Switch to another generation or boot it first.", "La génération sélectionnée est actuellement active. Basculez d'abord vers une autre génération ou démarrez-la."},
+        {"The command 'nix-env' was not found. Cannot delete the selected generation.", "La commande 'nix-env' est introuvable. Impossible de supprimer la génération sélectionnée."},
+        {"This only deletes the selected system generation from the Nix profile.\n", "Cela supprime uniquement la génération système sélectionnée du profil Nix.\n"},
+        {"Delete selected generation?", "Supprimer la génération sélectionnée ?"},
+        {"This action cannot be undone. The selected generation will be deleted.\n\nAre you sure you want to continue?", "Cette action est irréversible. La génération sélectionnée sera supprimée.\n\nÊtes-vous sûr de vouloir continuer ?"},
+        {"Delete generation (", "Supprimer la génération ("},
+
         {"Copyright (c) 2026 - 2027", "Copyright (c) 2026 - 2027"},
 
         {"System cleanup skipped.", "Nettoyage du système ignoré."},

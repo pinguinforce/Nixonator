@@ -249,7 +249,9 @@ std::vector<std::string> wrap_sudo_cmd(const std::vector<std::string>& cmd, bool
 }
 
 bool sudo_password_needed() {
-    auto r = run_command_capture({get_sudo_program(), "-n", "-v"});
+    if (::geteuid() == 0) return false;
+    // Gebruik 'true' i.p.v. '-v': werkt breder (ook met sudo-rs/wrappers) en vereist geen timestamp-update.
+    auto r = run_command_capture({get_sudo_program(), "-n", "true"});
     return r.exit_code != 0;
 }
 
