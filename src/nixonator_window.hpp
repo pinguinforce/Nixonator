@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -95,7 +96,14 @@ private:
     Gtk::ComboBoxText config_font_family_combo_;
     Gtk::ComboBoxText config_font_combo_;
     Gtk::Label config_font_size_label_;
-    Gtk::ComboBoxText language_combo_;
+    struct LanguageColumns : public Gtk::TreeModel::ColumnRecord {
+        Gtk::TreeModelColumn<Glib::ustring> name;
+        Gtk::TreeModelColumn<Glib::ustring> code;
+        LanguageColumns() { add(name); add(code); }
+    } language_columns_;
+    Glib::RefPtr<Gtk::ListStore> language_store_;
+    Gtk::TreeView language_tree_;
+    Gtk::ScrolledWindow language_scroll_;
     Gtk::Label* settings_title_label_ = nullptr;
     Gtk::Frame* appearance_frame_ = nullptr;
     Gtk::Frame* font_frame_ = nullptr;
@@ -743,23 +751,195 @@ private:
     }
 
     void on_browse_config() {
-        Gtk::FileChooserDialog dialog(*this, tr("Selecteer configuratiebestand", "Select configuration file"), Gtk::FILE_CHOOSER_ACTION_OPEN);
-        dialog.add_button(tr("Annuleren", "Cancel"), Gtk::RESPONSE_CANCEL);
-        dialog.add_button(tr("Openen", "Open"), Gtk::RESPONSE_OK);
+        // 1) Probeer externe bestandskiezer (vermijdt GTK filechooser-segfaults op sommige systemen).
         try {
-            dialog.set_current_folder("/etc/nixos");
-        } catch (...) {}
-        auto filter_nix = Gtk::FileFilter::create();
-        filter_nix->set_name(tr("Nix-bestanden (*.nix)", "Nix files (*.nix)"));
-        filter_nix->add_pattern("*.nix");
-        dialog.add_filter(filter_nix);
-        auto filter_any = Gtk::FileFilter::create();
-        filter_any->set_name(tr("Alle bestanden", "All files"));
-        filter_any->add_pattern("*");
-        dialog.add_filter(filter_any);
+            const std::string zenity = find_program("zenity");
+            const std::string kdialog = find_program("kdialog");
+            std::string start_dir = "/etc/nixos";
+            std::error_code ec;
+            if (!std::filesystem::is_directory(start_dir, ec)) {
+                const char* home = std::getenv("HOME");
+                start_dir = (home && *home && std::filesystem::is_directory(home, ec)) ? std::string(home) : std::string("/");
+            }
 
-        if (dialog.run() == Gtk::RESPONSE_OK) {
-            config_path_entry_.set_text(dialog.get_filename());
+            if (!zenity.empty()) {
+                std::vector<std::string> cmd;
+                cmd.push_back(zenity);
+                cmd.push_back("--file-selection");
+                cmd.push_back(std::string("--title=") + tr("Selecteer configuratiebestand", "Select configuration file"));
+                cmd.push_back(std::string("--filename=") + (start_dir.back() == '/' ? start_dir : start_dir + "/"));
+                cmd.push_back(std::string("--file-filter=") + tr("Nix-bestanden (*.nix)", "Nix files (*.nix)") + " | *.nix");
+                cmd.push_back(std::string("--file-filter=") + tr("Alle bestanden", "All files") + " | *");
+                auto r = run_command_capture(cmd);
+                if (r.exit_code == 0) {
+                    const std::string filename = trim(r.output);
+                    if (!filename.empty()) config_path_entry_.set_text(filename);
+                }
+                return; // annuleren/fout van extern programma: stil terug
+            }
+
+            if (!kdialog.empty()) {
+                auto r = run_command_capture({kdialog, "--getopenfilename", start_dir, "*.nix"});
+                if (r.exit_code == 0) {
+                    const std::string filename = trim(r.output);
+                    if (!filename.empty()) config_path_entry_.set_text(filename);
+                }
+                return;
+            }
+        } catch (...) {
+            // val terug op ingebouwde chooser
+        }
+
+        // 2) Ingebouwde eenvoudige chooser (geen GtkFileChooser -> vermijdt bekende crashes).
+        try {
+            Gtk::Dialog dialog(tr("Selecteer configuratiebestand", "Select configuration file"), *this, true);
+            dialog.add_button(tr("Annuleren", "Cancel"), Gtk::RESPONSE_CANCEL);
+            dialog.add_button(tr("Openen", "Open"), Gtk::RESPONSE_OK);
+            dialog.set_default_response(Gtk::RESPONSE_OK);
+            dialog.set_default_size(760, 520);
+
+            auto* area = dialog.get_content_area();
+            area->set_border_width(8);
+            area->set_spacing(8);
+
+            auto* path_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+            auto* up_btn = Gtk::manage(new Gtk::Button(tr("Omhoog", "Up")));
+            auto* path_entry = Gtk::manage(new Gtk::Entry());
+            path_row->pack_start(*up_btn, Gtk::PACK_SHRINK);
+            path_row->pack_start(*path_entry, Gtk::PACK_EXPAND_WIDGET);
+            area->pack_start(*path_row, Gtk::PACK_SHRINK);
+
+            struct Cols : public Gtk::TreeModel::ColumnRecord {
+                Gtk::TreeModelColumn<Glib::ustring> name;
+                Gtk::TreeModelColumn<std::string> full_path;
+                Gtk::TreeModelColumn<bool> is_dir;
+                Cols() { add(name); add(full_path); add(is_dir); }
+            } cols;
+            auto store = Gtk::ListStore::create(cols);
+            Gtk::TreeView view(store);
+            view.append_column(tr("Naam", "Name"), cols.name);
+            view.set_headers_visible(true);
+
+            auto* scrolled = Gtk::manage(new Gtk::ScrolledWindow());
+            scrolled->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+            scrolled->add(view);
+            area->pack_start(*scrolled, Gtk::PACK_EXPAND_WIDGET);
+
+            auto* filter_check = Gtk::manage(new Gtk::CheckButton(tr("Alleen .nix-bestanden tonen", "Show only .nix files")));
+            filter_check->set_active(true);
+            area->pack_start(*filter_check, Gtk::PACK_SHRINK);
+
+            std::string current_dir = "/etc/nixos";
+            std::error_code ec;
+            if (!std::filesystem::is_directory(current_dir, ec)) {
+                const char* home = std::getenv("HOME");
+                current_dir = (home && *home && std::filesystem::is_directory(home, ec)) ? std::string(home) : std::string("/");
+            }
+            // Als huidig pad in entry een bestaande map is, gebruik die.
+            {
+                const std::string existing = trim(config_path_entry_.get_text());
+                if (!existing.empty()) {
+                    std::error_code ec2;
+                    if (std::filesystem::is_directory(existing, ec2)) current_dir = existing;
+                    else if (std::filesystem::is_regular_file(existing, ec2)) current_dir = std::filesystem::path(existing).parent_path().string();
+                }
+            }
+
+            std::function<void(const std::string&)> populate = [&](const std::string& dir) {
+                store->clear();
+                path_entry->set_text(dir);
+                std::error_code ec2;
+                std::filesystem::path p(dir);
+                if (!std::filesystem::exists(p, ec2) || !std::filesystem::is_directory(p, ec2)) return;
+
+                std::vector<std::pair<std::string,bool>> entries;
+                for (const auto& ent : std::filesystem::directory_iterator(p, ec2)) {
+                    if (ec2) break;
+                    std::error_code ec3;
+                    const bool is_dir = ent.is_directory(ec3);
+                    const bool is_file = ent.is_regular_file(ec3);
+                    if (!is_dir && !is_file) continue;
+                    const std::string name = ent.path().filename().string();
+                    if (name.empty() || name[0] == '.') continue;
+                    if (!is_dir && filter_check->get_active()) {
+                        if (name.size() < 4 || name.substr(name.size() - 4) != ".nix") continue;
+                    }
+                    entries.push_back({name, is_dir});
+                }
+                std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) {
+                    if (a.second != b.second) return a.second > b.second; // dirs first
+                    return Glib::ustring(a.first).lowercase() < Glib::ustring(b.first).lowercase();
+                });
+                for (const auto& e : entries) {
+                    auto row = *store->append();
+                    row[cols.name] = (e.second ? "[DIR] " : "") + e.first;
+                    row[cols.full_path] = (std::filesystem::path(dir) / e.first).string();
+                    row[cols.is_dir] = e.second;
+                }
+            };
+
+            up_btn->signal_clicked().connect([&]() {
+                std::filesystem::path p(path_entry->get_text());
+                if (p.has_parent_path()) {
+                    current_dir = p.parent_path().string();
+                    populate(current_dir);
+                }
+            });
+            filter_check->signal_toggled().connect([&]() { populate(path_entry->get_text()); });
+            path_entry->signal_activate().connect([&]() {
+                std::error_code ec2;
+                std::string p = trim(path_entry->get_text());
+                if (std::filesystem::is_directory(p, ec2)) {
+                    current_dir = p;
+                    populate(current_dir);
+                }
+            });
+
+            view.signal_row_activated().connect([&](const Gtk::TreeModel::Path& mpath, Gtk::TreeViewColumn*) {
+                auto it = store->get_iter(mpath);
+                if (!it) return;
+                auto row = *it;
+                const bool is_dir = row[cols.is_dir];
+                const std::string fp = row[cols.full_path];
+                if (is_dir) {
+                    current_dir = fp;
+                    populate(current_dir);
+                } else {
+                    path_entry->set_text(fp);
+                    dialog.response(Gtk::RESPONSE_OK);
+                }
+            });
+
+            populate(current_dir);
+            dialog.show_all_children();
+            const int response = dialog.run();
+            if (response == Gtk::RESPONSE_OK) {
+                // Gebruik geselecteerde rij of handmatig ingevuld pad.
+                std::string chosen;
+                auto sel = view.get_selection();
+                if (sel) {
+                    auto it = sel->get_selected();
+                    if (it) {
+                        auto row = *it;
+                        if (!static_cast<bool>(row[cols.is_dir])) chosen = row[cols.full_path];
+                    }
+                }
+                if (chosen.empty()) chosen = trim(path_entry->get_text());
+                std::error_code ec3;
+                if (!chosen.empty() && std::filesystem::is_regular_file(chosen, ec3)) {
+                    config_path_entry_.set_text(chosen);
+                } else if (!chosen.empty() && std::filesystem::is_directory(chosen, ec3)) {
+                    // gebruiker selecteerde map; negeren
+                } else if (!chosen.empty()) {
+                    config_path_entry_.set_text(chosen);
+                }
+            }
+        } catch (const std::exception& e) {
+            show_error(tr("Kon bestandskiezer niet openen", "Could not open file chooser"),
+                       Glib::ustring(e.what()));
+        } catch (...) {
+            show_error(tr("Kon bestandskiezer niet openen", "Could not open file chooser"),
+                       tr("Onbekende fout bij openen van bestandskiezer.", "Unknown error while opening file chooser."));
         }
     }
 
@@ -1260,8 +1440,59 @@ private:
         if (theme_notify_conn_.connected()) theme_notify_conn_.block(false);
     }
 
+    void rebuild_language_list() {
+        if (!language_store_) {
+            language_store_ = Gtk::ListStore::create(language_columns_);
+            language_tree_.set_model(language_store_);
+        }
+        language_store_->clear();
+        struct LangItem { const char* code; const char* name; };
+        const LangItem langs[] = {
+            {"nl", "Nederlands"},
+            {"en", "English"},
+            {"de", "Deutsch"},
+            {"es", "Español"},
+            {"it", "Italiano"},
+            {"fr", "Français"},
+            {"tr", "Türkçe"},
+            {"pt", "Português"},
+            {"fi", "Suomi"},
+            {"da", "Dansk"},
+            {"sv", "Svenska"},
+            {"no", "Norsk"}
+        };
+        const std::string current = app_language_code();
+        Gtk::TreeModel::iterator active_it;
+        for (const auto& l : langs) {
+            auto row = *(language_store_->append());
+            row[language_columns_.name] = l.name;
+            row[language_columns_.code] = l.code;
+            if (l.code == current) active_it = row;
+        }
+        auto sel = language_tree_.get_selection();
+        if (sel) {
+            if (active_it) {
+                sel->select(active_it);
+                // scroll to selected row
+                auto path = language_store_->get_path(active_it);
+                language_tree_.scroll_to_row(path);
+            } else if (language_store_->children().size() > 0) {
+                sel->select(language_store_->children().begin());
+            }
+        }
+    }
+
     void apply_selected_language() {
-        set_app_language(app_language_from_code(language_combo_.get_active_id()));
+        std::string code;
+        if (language_store_) {
+            auto sel = language_tree_.get_selection();
+            if (sel) {
+                auto it = sel->get_selected();
+                if (it) code = Glib::ustring((*it)[language_columns_.code]);
+            }
+        }
+        if (code.empty()) code = app_language_code();
+        set_app_language(app_language_from_code(code));
         apply_language();
         save_app_config();
     }
@@ -1304,15 +1535,7 @@ private:
         if (language_frame_) language_frame_->set_label(tr("Taal", "Language"));
         if (apply_language_button_) apply_language_button_->set_label(tr("Toepassen", "Apply"));
         if (language_hint_label_) language_hint_label_->set_text(tr("Kies de taal van de applicatie.", "Choose the application language."));
-        language_combo_.remove_all();
-        language_combo_.append("nl", "Nederlands");
-        language_combo_.append("en", "English");
-        language_combo_.append("de", "Deutsch");
-        language_combo_.append("es", "Español");
-        language_combo_.append("it", "Italiano");
-        language_combo_.append("fr", "Français");
-        language_combo_.append("tr", "Türkçe");
-        language_combo_.set_active_id(app_language_code());
+        rebuild_language_list();
 
         // Generations
         if (generations_info_label_) generations_info_label_->set_text(tr("Overzicht van systeemgeneraties uit /nix/var/nix/profiles/system.", "Overview of system generations from /nix/var/nix/profiles/system."));
@@ -1402,8 +1625,8 @@ private:
             "Tip: 'nix-collect-garbage -d' also removes old generations (except those still referenced). If sudo is needed, Nixonator will ask for your password in a GUI window."));
 
         // Info
-        if (info_version_label_) info_version_label_->set_markup(tr("<span size='18000'>Versie 1.0</span>", "<span size='18000'>Version 1.0</span>"));
-        if (info_author_label_) info_author_label_->set_markup(tr("<span size='16000'>Gemaakt door V. van Gent.</span>", "<span size='16000'>Made by V. van Gent.</span>"));
+        if (info_version_label_) info_version_label_->set_markup(tr("<span size='18000'>Versie 1.1</span>", "<span size='18000'>Version 1.1</span>"));
+        if (info_author_label_) info_author_label_->set_markup(tr("<span size='16000'>Gemaakt door Nix-Coder.</span>", "<span size='16000'>Made by Nix-Coder.</span>"));
         if (info_year_label_) info_year_label_->set_markup(tr("<span size='15000'>Copyright (c) 2026 - 2027</span>", "<span size='15000'>Copyright (c) 2026 - 2027</span>"));
         if (info_email_label_) info_email_label_->set_markup("<span size='14000'>pinguin_force@hotmail.com</span>");
         if (info_license_button_) info_license_button_->set_label(tr("Licentie", "License"));
@@ -1539,18 +1762,23 @@ private:
         auto* lang_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
         lang_box->pack_start(*lang_row, Gtk::PACK_SHRINK);
 
-        language_combo_.remove_all();
-        language_combo_.append("nl", "Nederlands");
-        language_combo_.append("en", "English");
-        language_combo_.append("de", "Deutsch");
-        language_combo_.append("es", "Español");
-        language_combo_.append("it", "Italiano");
-        language_combo_.append("fr", "Français");
-        language_combo_.append("tr", "Türkçe");
-        language_combo_.set_active_id(app_language_code());
-        lang_row->pack_start(language_combo_, Gtk::PACK_SHRINK);
+        rebuild_language_list();
+        language_store_ = Gtk::ListStore::create(language_columns_);
+        language_tree_.set_model(language_store_);
+        language_tree_.append_column("Taal", language_columns_.name);
+        language_tree_.set_headers_visible(false);
+        language_tree_.get_selection()->set_mode(Gtk::SELECTION_SINGLE);
+        language_tree_.signal_row_activated().connect([this](const Gtk::TreeModel::Path&, Gtk::TreeViewColumn*) {
+            apply_selected_language();
+        });
+        language_scroll_.set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+        language_scroll_.set_min_content_height(150); // ~5 items zichtbaar
+        language_scroll_.set_propagate_natural_width(true);
+        language_scroll_.add(language_tree_);
+        lang_row->pack_start(language_scroll_, Gtk::PACK_SHRINK);
 
         apply_language_button_ = Gtk::manage(new Gtk::Button("Toepassen"));
+        apply_language_button_->set_valign(Gtk::ALIGN_START);
         apply_language_button_->signal_clicked().connect(sigc::mem_fun(*this, &NixonatorWindow::apply_selected_language));
         lang_row->pack_start(*apply_language_button_, Gtk::PACK_SHRINK);
 
@@ -1579,13 +1807,13 @@ private:
         box->pack_start(*title, Gtk::PACK_SHRINK);
 
         info_version_label_ = Gtk::manage(new Gtk::Label());
-        info_version_label_->set_markup("<span size='18000'>Versie 1.0</span>");
+        info_version_label_->set_markup("<span size='18000'>Versie 1.1</span>");
         info_version_label_->set_xalign(0.5f);
         info_version_label_->set_justify(Gtk::JUSTIFY_CENTER);
         box->pack_start(*info_version_label_, Gtk::PACK_SHRINK);
 
         info_author_label_ = Gtk::manage(new Gtk::Label());
-        info_author_label_->set_markup("<span size='16000'>Gemaakt door V. van Gent.</span>");
+        info_author_label_->set_markup("<span size='16000'>Gemaakt door Nix-Coder.</span>");
         info_author_label_->set_xalign(0.5f);
         info_author_label_->set_justify(Gtk::JUSTIFY_CENTER);
         box->pack_start(*info_author_label_, Gtk::PACK_SHRINK);
@@ -2642,3 +2870,4 @@ private:
         channel_use_sudo_.set_sensitive(!running);
     }
 };
+

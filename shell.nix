@@ -1,3 +1,7 @@
+#
+# nix-shell script to download the build environment.
+#
+
 { pkgs ? import <nixpkgs> {} }:
 
 pkgs.mkShell {

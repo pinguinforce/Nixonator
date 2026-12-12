@@ -1,26 +1,38 @@
-# Nixonator
+# Nixonator builders instructions.
 
-Howto get a copy of Nixonator on your computer.
+IMPORTANT NOTICE!
 
-Find a suitable directory on your system to store the repository in and run 
-the following commands:
+THIS PROGRAM IS MENT TO RUN AS NORMAL USER ONLY, MAKE SURE THAT THIS USER IS A MEMBER
+OF THE WHEEL GROUP! DO NOT RUN THIS APPLICATION AS ADMINISTRATOR (ROOT) AS IT WILL MOST 
+LIKELY DISTROY YOUR ENTIRE FILESYSTEM!!!!
 
-nix-shell -p git              -> This will give you access to git in a temporary shell
 
-git clone https://github.com/pinguinforce/Nixonator
+Howto get a copy of Nixonator on your computer:
 
-exit                         -> This will exit the shell (Double check this!)
+
+nix-shell -p git 
+
+git clone https://github.com/pinguinforce/nixonator
+
+exit
 
 
 How to build it:
 
-cd /your-directory-of-choice/Nixonator
+cd ./nixonator
+
 chmod 0755 ./builder.sh
-Start the builder script with ./builder.sh
 
-Nixos will now download the proper build tools and build Nixonator.
+./builder.sh
 
-After completion of the build the application should automaticaly start.
 
-The end result can be found in /directory-of-your-choice/Nixonator/build/nixonator
+This should make NixOS download the build environment and build the Nixonater executable.
+
+Nixonator will automaticaly start after the build has completed.
+
+This will also create a ~/.nix-defexpr directory in your home director you can close
+it up with chmod 0700 if you like but is a NixOS thing that needs to be there.
+
+Copy the executable ./nixonator/build/nixonator to a directory on your system for
+example ~/.local/bin/ run it from there or add it to your start menu.
 
