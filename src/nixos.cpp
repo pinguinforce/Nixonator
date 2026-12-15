@@ -120,7 +120,7 @@ static std::optional<int> detect_active_generation_number(const std::string& pro
         if (auto n = parse_generation_number_from_name(trim(r.output))) return n;
     }
 
-    // Fallback: compare resolved targets of profile and each generation link.
+    // Terugval: Vergelijk resultaat van aangetroffen doel profiel en elke generatie link.
     const std::string profile_target = resolve_link_target(profile);
     if (!profile_target.empty()) {
         for (const auto& g : generations) {
@@ -137,7 +137,7 @@ static void mark_active_generation(std::vector<Generation>& generations, const s
     auto active = detect_active_generation_number(profile, generations);
     if (!active.has_value()) return;
 
-    // Only override when the detected active generation is present in the list.
+    // Alleen overschrijven als er een actieve generatie in de lijst is aangetroffen.
     bool found = false;
     for (const auto& g : generations) {
         if (g.number == *active) { found = true; break; }

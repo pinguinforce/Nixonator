@@ -2,26 +2,35 @@
 
 #include "app_i18n.hpp"
 #include "config_editor_window.hpp"
+#include "gpl3.h"
 #include "nixos.hpp"
 #include "utils.hpp"
 
 #include <gtkmm.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <iomanip>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <chrono>
+#include <climits>
 #include <signal.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 class NixonatorWindow : public Gtk::ApplicationWindow {
@@ -50,6 +59,7 @@ public:
     }
 
     ~NixonatorWindow() override {
+        stats_refresh_conn_.disconnect();
         // Bewaar actuele venstergrootte bij afsluiten (zonder foutmeldingen).
         int w = 0, h = 0;
         get_size(w, h);
@@ -76,6 +86,162 @@ private:
         Gtk::TreeModelColumn<Glib::ustring> time;
         Gtk::TreeModelColumn<Glib::ustring> status;
         Gtk::TreeModelColumn<int> weight;
+    };
+
+    // Zelfgetekende grafieken: geen icon-thema-afhankelijkheid.
+    class StatChart : public Gtk::DrawingArea {
+    public:
+        enum class Kind { Storage, Bars, Gauge, Clock };
+
+        explicit StatChart(Kind kind, double accent_r = 0.21, double accent_g = 0.52, double accent_b = 0.88)
+            : kind_(kind), accent_r_(accent_r), accent_g_(accent_g), accent_b_(accent_b) {
+            set_hexpand(true);
+            set_vexpand(true);
+            set_size_request(140, 90);
+            signal_draw().connect(sigc::mem_fun(*this, &StatChart::on_draw));
+        }
+
+        void set_fraction(double value) {
+            fraction_ = std::max(0.0, std::min(1.0, value));
+            queue_draw();
+        }
+
+        void set_count(int count) {
+            count_ = std::max(0, count);
+            queue_draw();
+        }
+
+        void set_time_text(const Glib::ustring& text) {
+            int h = 0, m = 0, s = 0;
+            char colon1 = 0, colon2 = 0;
+            std::string time_part(text.c_str());
+            const auto space = time_part.find_last_of(' ');
+            if (space != std::string::npos) time_part = time_part.substr(space + 1);
+            std::istringstream ss(time_part);
+            if (ss >> h >> colon1 >> m >> colon2 >> s) {
+                hour_ = std::max(0, std::min(23, h));
+                minute_ = std::max(0, std::min(59, m));
+                second_ = std::max(0, std::min(59, s));
+            } else {
+                hour_ = minute_ = second_ = 0;
+            }
+            queue_draw();
+        }
+
+    private:
+        bool on_draw(const Cairo::RefPtr<Cairo::Context>& cr) {
+            const int w = get_allocated_width();
+            const int h = get_allocated_height();
+            if (w <= 0 || h <= 0) return false;
+
+            const Gdk::RGBA fg = get_style_context()->get_color();
+            const double br = fg.get_red(), bg = fg.get_green(), bb = fg.get_blue();
+            switch (kind_) {
+                case Kind::Storage: draw_storage(cr, w, h, br, bg, bb); break;
+                case Kind::Bars: draw_bars(cr, w, h, br, bg, bb); break;
+                case Kind::Gauge: draw_gauge(cr, w, h, br, bg, bb); break;
+                case Kind::Clock: draw_clock(cr, w, h, br, bg, bb); break;
+            }
+            return false;
+        }
+
+        void draw_gauge(const Cairo::RefPtr<Cairo::Context>& cr, int w, int h, double br, double bg, double bb) {
+            const double kPi = 3.14159265358979323846;
+            const double cx = w / 2.0, cy = h / 2.0;
+            const double radius = std::min(w, h) * 0.34;
+            const double line = std::max(6.0, radius * 0.22);
+            cr->save();
+            cr->set_line_width(line);
+            cr->set_line_cap(Cairo::LINE_CAP_ROUND);
+            cr->set_source_rgba(br, bg, bb, 0.14);
+            cr->arc(cx, cy, radius, -kPi / 2.0, 1.5 * kPi);
+            cr->stroke();
+            cr->set_source_rgba(accent_r_, accent_g_, accent_b_, 0.95);
+            cr->arc(cx, cy, radius, -kPi / 2.0, -kPi / 2.0 + 2.0 * kPi * fraction_);
+            cr->stroke();
+            cr->restore();
+        }
+
+        void draw_bars(const Cairo::RefPtr<Cairo::Context>& cr, int w, int h, double br, double bg, double bb) {
+            const int bars = 8;
+            const double gap = std::max(3.0, w * 0.012);
+            const double bar_w = (w - gap * (bars - 1)) / bars;
+            const int active = std::min(bars, count_);
+            cr->save();
+            for (int i = 0; i < bars; ++i) {
+                const double frac = static_cast<double>(i + 1) / static_cast<double>(bars);
+                const double bar_h = (h - 8.0) * frac;
+                const bool on = i < active;
+                cr->set_source_rgba(on ? accent_r_ : br, on ? accent_g_ : bg, on ? accent_b_ : bb, on ? 0.95 : 0.14);
+                cr->rectangle(gap / 2.0 + i * (bar_w + gap), h - 4.0 - bar_h, bar_w, bar_h);
+                cr->fill();
+            }
+            cr->restore();
+        }
+
+        void draw_storage(const Cairo::RefPtr<Cairo::Context>& cr, int w, int h, double br, double bg, double bb) {
+            cr->save();
+            for (int i = 0; i < 3; ++i) {
+                const double bar_w = w * 0.72 * (1.0 - i * 0.16);
+                const double bar_h = std::max(6.0, h * 0.09);
+                const double y = h * 0.16 + i * (h * 0.18);
+                cr->set_source_rgba(accent_r_, accent_g_, accent_b_, 0.30 + i * 0.20);
+                cr->rectangle((w - bar_w) / 2.0, y, bar_w, bar_h);
+                cr->fill();
+            }
+            const double bar_h = std::max(4.0, h * 0.055);
+            const double y = h * 0.76;
+            cr->set_source_rgba(br, bg, bb, 0.14);
+            cr->rectangle(w * 0.10, y, w * 0.80, bar_h);
+            cr->fill();
+            cr->set_source_rgba(accent_r_, accent_g_, accent_b_, 0.95);
+            cr->rectangle(w * 0.10, y, w * 0.80 * fraction_, bar_h);
+            cr->fill();
+            cr->restore();
+        }
+
+        void draw_clock(const Cairo::RefPtr<Cairo::Context>& cr, int w, int h, double br, double bg, double bb) {
+            const double kPi = 3.14159265358979323846;
+            const double cx = w / 2.0, cy = h / 2.0;
+            const double radius = std::min(w, h) * 0.36;
+            cr->save();
+            cr->set_source_rgba(accent_r_, accent_g_, accent_b_, 0.16);
+            cr->arc(cx, cy, radius, 0.0, 2.0 * kPi);
+            cr->fill();
+            cr->set_source_rgba(br, bg, bb, 0.30);
+            cr->set_line_width(2.0);
+            cr->arc(cx, cy, radius, 0.0, 2.0 * kPi);
+            cr->stroke();
+
+            for (int i = 0; i < 12; ++i) {
+                const double angle = i * kPi / 6.0 - kPi / 2.0;
+                cr->set_source_rgba(br, bg, bb, 0.35);
+                cr->set_line_width(1.5);
+                cr->move_to(cx + std::cos(angle) * radius * 0.76, cy + std::sin(angle) * radius * 0.76);
+                cr->line_to(cx + std::cos(angle) * radius * 0.90, cy + std::sin(angle) * radius * 0.90);
+                cr->stroke();
+            }
+
+            const double hour_angle = ((hour_ % 12) + minute_ / 60.0) * kPi / 6.0 - kPi / 2.0;
+            const double minute_angle = (minute_ + second_ / 60.0) * kPi / 30.0 - kPi / 2.0;
+            cr->set_line_cap(Cairo::LINE_CAP_ROUND);
+            cr->set_source_rgba(accent_r_, accent_g_, accent_b_, 0.95);
+            cr->set_line_width(3.0);
+            cr->move_to(cx, cy);
+            cr->line_to(cx + std::cos(hour_angle) * radius * 0.45, cy + std::sin(hour_angle) * radius * 0.45);
+            cr->stroke();
+            cr->set_line_width(2.0);
+            cr->move_to(cx, cy);
+            cr->line_to(cx + std::cos(minute_angle) * radius * 0.65, cy + std::sin(minute_angle) * radius * 0.65);
+            cr->stroke();
+            cr->restore();
+        }
+
+        Kind kind_;
+        double accent_r_, accent_g_, accent_b_;
+        double fraction_ = 0.0;
+        int count_ = 0;
+        int hour_ = 0, minute_ = 0, second_ = 0;
     };
 
     // UI
@@ -135,6 +301,27 @@ private:
     Gtk::Label* generations_version_title_label_ = nullptr;
     Gtk::Button* generations_refresh_button_ = nullptr;
     Gtk::Label* generations_note_label_ = nullptr;
+
+    // Statistics tab
+    Gtk::Label* stats_title_label_ = nullptr;
+    Gtk::Label* stats_subtitle_label_ = nullptr;
+    std::vector<Gtk::Label*> stats_card_title_labels_;
+    Gtk::Label* stats_nix_space_label_ = nullptr;
+    Gtk::Label* stats_generation_count_label_ = nullptr;
+    Gtk::Label* stats_memory_label_ = nullptr;
+    Gtk::Label* stats_cpu_label_ = nullptr;
+    Gtk::Label* stats_disk_label_ = nullptr;
+    Gtk::Label* stats_updated_label_ = nullptr;
+    StatChart* stats_nix_chart_ = nullptr;
+    StatChart* stats_generation_chart_ = nullptr;
+    StatChart* stats_memory_chart_ = nullptr;
+    StatChart* stats_cpu_chart_ = nullptr;
+    StatChart* stats_disk_chart_ = nullptr;
+    StatChart* stats_updated_chart_ = nullptr;
+    Gtk::Button* stats_refresh_button_ = nullptr;
+    bool stats_loaded_ = false;
+    bool stats_refresh_scheduled_ = false;
+    sigc::connection stats_refresh_conn_;
 
     // Rebuild tab
     Gtk::RadioButton action_switch_{"switch (nu activeren)"};
@@ -196,6 +383,7 @@ private:
     Gtk::Button* config_browse_button_ = nullptr;
     Gtk::Button* config_view_button_ = nullptr;
     Gtk::Button* config_edit_button_ = nullptr;
+    Gtk::Button* config_new_button_ = nullptr;
     Gtk::Label* config_note_label_ = nullptr;
 
     // Info tab
@@ -241,6 +429,53 @@ private:
     Gtk::Label* channels_note_label_ = nullptr;
     Gtk::Button* channels_clear_button_ = nullptr;
 
+    // Firewall tab
+    Gtk::ComboBoxText firewall_protocol_combo_;
+    Gtk::ComboBoxText firewall_icmp_type_combo_;
+    Gtk::Entry firewall_port_entry_;
+    Gtk::Entry firewall_ip_entry_;
+    Gtk::Entry firewall_dst_ip_entry_;
+    Gtk::CheckButton firewall_stateful_{"Stateful regel"};
+    Gtk::ComboBoxText firewall_ctstate_combo_;
+    Gtk::Button firewall_ctstate_add_button_{"Toevoegen"};
+    Gtk::Button firewall_ctstate_clear_button_{"Wissen"};
+    Gtk::Label firewall_ctstate_selected_label_;
+    std::vector<std::string> firewall_selected_ctstates_;
+    Gtk::CheckButton firewall_use_sudo_{"Als root uitvoeren (sudo)"};
+    Gtk::Label firewall_cmd_preview_;
+    Gtk::Button firewall_open_button_{"Poort openen"};
+    Gtk::Button firewall_reset_button_{"Firewall resetten"};
+    Gtk::Button firewall_help_button_{"Help"};
+    Gtk::Button firewall_show_button_{"Regels tonen"};
+    Gtk::Button firewall_apply_saved_button_{"Opgeslagen regels toepassen"};
+    Gtk::Button firewall_cancel_button_{"Stoppen"};
+    Gtk::TextView firewall_output_view_;
+    Glib::RefPtr<Gtk::TextBuffer> firewall_output_buffer_;
+    Gtk::Label* firewall_desc_label_ = nullptr;
+    Gtk::Frame* firewall_action_frame_ = nullptr;
+    Gtk::Label* firewall_protocol_label_ = nullptr;
+    Gtk::Label* firewall_icmp_type_label_ = nullptr;
+    Gtk::Label* firewall_port_label_ = nullptr;
+    Gtk::Label* firewall_ip_label_ = nullptr;
+    Gtk::Label* firewall_dst_ip_label_ = nullptr;
+    Gtk::Label* firewall_ctstate_label_ = nullptr;
+    Gtk::Label* firewall_cmd_title_ = nullptr;
+    Gtk::Frame* firewall_output_frame_ = nullptr;
+    Gtk::Label* firewall_note_label_ = nullptr;
+    Gtk::Button* firewall_clear_button_ = nullptr;
+
+    struct FirewallUserRule {
+        std::string proto;   // tcp/udp/icmp
+        std::string port;    // 1-65535 (tcp/udp only)
+        std::string ip;      // optional source IP/CIDR
+        std::string dst_ip;  // optional destination IP/CIDR
+        bool stateful = false;
+        std::string ctstate; // optional conntrack state(s), e.g. NEW,ESTABLISHED
+        std::string icmp_type; // optional ICMP type/state (icmp only)
+    };
+    // Firewall user-added rules (persisted in config).
+    std::vector<FirewallUserRule> firewall_user_rules_;
+
     // Process state
     GPid child_pid_ = 0;
     Glib::RefPtr<Glib::IOChannel> child_channel_;
@@ -252,8 +487,17 @@ private:
     std::string current_task_name_;
     bool refresh_generations_after_task_ = false;
     bool prompt_cleanup_after_build_reset_ = false;
-    enum class ActiveTask { None, Rebuild, Cleanup, Channels };
+    bool prompt_reboot_after_boot_ = false;
+    enum class ActiveTask { None, Rebuild, Cleanup, Channels, Firewall };
     ActiveTask active_task_ = ActiveTask::None;
+    std::string pending_firewall_action_;
+    std::string pending_firewall_proto_;
+    std::string pending_firewall_port_;
+    std::string pending_firewall_ip_;
+    std::string pending_firewall_dst_ip_;
+    bool pending_firewall_stateful_ = false;
+    std::string pending_firewall_ctstate_;
+    std::string pending_firewall_icmp_type_;
 
     void build_ui() {
         add(root_);
@@ -279,6 +523,13 @@ private:
         system_notebook_.append_page(*build_rebuild_page(), "Rebuild");
         system_notebook_.append_page(*build_config_page(), "Configuratie");
         system_notebook_.append_page(*build_channels_page(), "Kanalen");
+        system_notebook_.append_page(*build_firewall_page(), "Firewall");
+        system_notebook_.append_page(*build_statistics_page(), "Statistieken");
+        system_notebook_.signal_switch_page().connect([this](Gtk::Widget*, guint page_num) {
+            if (system_notebook_.get_nth_page(page_num) == system_notebook_.get_nth_page(system_notebook_.get_n_pages() - 1)) {
+                schedule_statistics_refresh();
+            }
+        });
         system_box->pack_start(system_notebook_, Gtk::PACK_EXPAND_WIDGET);
         main_notebook_.append_page(*system_box, "Systeem");
 
@@ -369,6 +620,127 @@ private:
         return box;
     }
 
+    void ensure_statistics_css() {
+        static bool added = false;
+        if (added) return;
+        auto provider = Gtk::CssProvider::create();
+        try {
+            provider->load_from_data(
+                ".stat-card { padding: 4px; }"
+                ".stat-card-title { font-weight: bold; }"
+                ".stat-value { font-size: 18px; font-weight: bold; }");
+            const auto screen = Gdk::Screen::get_default();
+            if (screen) {
+                Gtk::StyleContext::add_provider_for_screen(screen, provider, GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+                added = true;
+            }
+        } catch (...) {
+            // CSS is optioneel; zonder provider blijft de pagina bruikbaar.
+        }
+    }
+
+    Gtk::Widget* make_stat_card(const Glib::ustring& title,
+                                StatChart::Kind kind,
+                                double accent_r,
+                                double accent_g,
+                                double accent_b,
+                                Gtk::Label*& value_label,
+                                StatChart*& chart) {
+        auto* frame = Gtk::manage(new Gtk::Frame());
+        frame->set_shadow_type(Gtk::SHADOW_ETCHED_IN);
+        frame->set_hexpand(true);
+        frame->set_vexpand(true);
+        frame->set_margin_left(4);
+        frame->set_margin_right(4);
+        frame->set_margin_top(4);
+        frame->set_margin_bottom(4);
+        frame->get_style_context()->add_class("stat-card");
+
+        auto* inner = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+        inner->set_border_width(12);
+        inner->set_hexpand(true);
+        inner->set_vexpand(true);
+
+        chart = Gtk::manage(new StatChart(kind, accent_r, accent_g, accent_b));
+        inner->pack_start(*chart, Gtk::PACK_EXPAND_WIDGET);
+
+        auto* title_label = Gtk::manage(new Gtk::Label());
+        title_label->set_xalign(0.0f);
+        title_label->set_line_wrap(true);
+        title_label->get_style_context()->add_class("stat-card-title");
+        title_label->set_markup(Glib::ustring("<b>") + Glib::Markup::escape_text(title) + "</b>");
+        stats_card_title_labels_.push_back(title_label);
+        inner->pack_start(*title_label, Gtk::PACK_SHRINK);
+
+        value_label = Gtk::manage(new Gtk::Label("..."));
+        value_label->set_xalign(0.0f);
+        value_label->set_line_wrap(true);
+        value_label->set_selectable(true);
+        value_label->set_hexpand(true);
+        value_label->get_style_context()->add_class("stat-value");
+        inner->pack_start(*value_label, Gtk::PACK_SHRINK);
+
+        frame->add(*inner);
+        return frame;
+    }
+
+    Gtk::Widget* build_statistics_page() {
+        ensure_statistics_css();
+
+        auto* box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 12));
+        box->set_border_width(12);
+        box->set_hexpand(true);
+        box->set_vexpand(true);
+
+        auto* header = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 12));
+        auto* header_text = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
+        stats_title_label_ = Gtk::manage(new Gtk::Label());
+        stats_title_label_->set_xalign(0.0f);
+        stats_title_label_->set_markup(tr("<span size='15000' weight='bold'>Systeemstatistieken</span>", "<span size='15000' weight='bold'>System statistics</span>"));
+        stats_subtitle_label_ = Gtk::manage(new Gtk::Label(
+            tr("Overzicht van schijf-, geheugen- en processorgebruik", "Overview of disk, memory and CPU usage")));
+        stats_subtitle_label_->set_xalign(0.0f);
+        stats_subtitle_label_->get_style_context()->add_class("dim-label");
+        header_text->pack_start(*stats_title_label_, Gtk::PACK_SHRINK);
+        header_text->pack_start(*stats_subtitle_label_, Gtk::PACK_SHRINK);
+        header->pack_start(*header_text, Gtk::PACK_EXPAND_WIDGET);
+
+        stats_refresh_button_ = Gtk::manage(new Gtk::Button(tr("Vernieuwen", "Refresh")));
+        stats_refresh_button_->signal_clicked().connect([this]() { schedule_statistics_refresh(); });
+        header->pack_end(*stats_refresh_button_, Gtk::PACK_SHRINK);
+        box->pack_start(*header, Gtk::PACK_SHRINK);
+
+        auto* grid = Gtk::manage(new Gtk::Grid());
+        grid->set_hexpand(true);
+        grid->set_vexpand(true);
+        grid->set_row_homogeneous(true);
+        grid->set_column_homogeneous(true);
+        grid->set_row_spacing(10);
+        grid->set_column_spacing(10);
+
+        grid->attach(*make_stat_card(tr("Gebruikte ruimte voor generaties", "Used space for generations"),
+                                     StatChart::Kind::Storage, 0.85, 0.55, 0.15,
+                                     stats_nix_space_label_, stats_nix_chart_), 0, 0, 1, 1);
+        grid->attach(*make_stat_card(tr("Generaties", "Generations"),
+                                     StatChart::Kind::Bars, 0.60, 0.35, 0.80,
+                                     stats_generation_count_label_, stats_generation_chart_), 1, 0, 1, 1);
+        grid->attach(*make_stat_card(tr("Geheugen", "Memory"),
+                                     StatChart::Kind::Gauge, 0.20, 0.52, 0.90,
+                                     stats_memory_label_, stats_memory_chart_), 0, 1, 1, 1);
+        grid->attach(*make_stat_card(tr("Processor", "Processor"),
+                                     StatChart::Kind::Gauge, 0.20, 0.70, 0.45,
+                                     stats_cpu_label_, stats_cpu_chart_), 1, 1, 1, 1);
+        grid->attach(*make_stat_card(tr("Systeemschijf", "System disk"),
+                                     StatChart::Kind::Gauge, 0.15, 0.65, 0.70,
+                                     stats_disk_label_, stats_disk_chart_), 0, 2, 1, 1);
+        grid->attach(*make_stat_card(tr("Laatst bijgewerkt", "Last updated"),
+                                     StatChart::Kind::Clock, 0.45, 0.50, 0.60,
+                                     stats_updated_label_, stats_updated_chart_), 1, 2, 1, 1);
+        box->pack_start(*grid, Gtk::PACK_EXPAND_WIDGET);
+
+        return box;
+    }
+
     Gtk::Widget* build_rebuild_page() {
         auto* box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
         box->set_border_width(10);
@@ -425,7 +797,16 @@ private:
         auto update = sigc::mem_fun(*this, &NixonatorWindow::update_rebuild_command_preview);
         action_switch_.signal_toggled().connect(update);
         action_boot_.signal_toggled().connect(update);
-        opt_upgrade_.signal_toggled().connect(update);
+        opt_upgrade_.signal_toggled().connect([this, update]() {
+            if (opt_upgrade_.get_active()) {
+                // --upgrade should not be combined with an immediate switch.
+                action_boot_.set_active(true);
+                action_switch_.set_sensitive(false);
+            } else {
+                action_switch_.set_sensitive(!command_running_);
+            }
+            update();
+        });
         opt_show_trace_.signal_toggled().connect(update);
         opt_flake_.signal_toggled().connect([this]() {
             flake_entry_.set_sensitive(opt_flake_.get_active() && !command_running_);
@@ -523,6 +904,10 @@ private:
         config_edit_button_->get_style_context()->add_class("suggested-action");
         config_edit_button_->signal_clicked().connect([this]() { open_config_window(true); });
         btn_row->pack_start(*config_edit_button_, Gtk::PACK_SHRINK);
+
+        config_new_button_ = Gtk::manage(new Gtk::Button("Nieuw bestand..."));
+        config_new_button_->signal_clicked().connect(sigc::mem_fun(*this, &NixonatorWindow::on_new_config_file));
+        btn_row->pack_start(*config_new_button_, Gtk::PACK_SHRINK);
 
         config_note_label_ = Gtk::manage(new Gtk::Label(
             "Bewerken gebruikt een apart venster met nvim-achtige kleuren. Opslaan schrijft het bestand terug via sudo (met GUI-wachtwoordprompt indien nodig)."));
@@ -1030,7 +1415,28 @@ private:
         }
     }
 
-    void open_config_window(bool editable) {
+    static std::string default_nixos_config_skeleton() {
+        return
+R"NIX({ config, pkgs, ... }:
+
+{
+}
+)NIX";
+    }
+
+    static std::string default_nixos_flake_skeleton() {
+        return
+R"NIX({
+  inputs = {
+  };
+
+  outputs = { ... }: {
+  };
+}
+)NIX";
+    }
+
+    void open_config_window(bool editable, const std::string& initial_content_if_missing = "") {
         const std::string path = trim(config_path_entry_.get_text());
         if (path.empty()) {
             show_error(tr("Geen pad opgegeven", "No path provided"), tr("Vul een pad naar een NixOS-configuratiebestand in.", "Enter a path to a NixOS configuration file."));
@@ -1040,29 +1446,37 @@ private:
         std::string err;
         std::string content = read_file_contents(path, err);
         if (!err.empty()) {
-            // Try reading via sudo cat (some setups restrict permissions)
-            if (sudo_needs_password()) {
-                // Can't prompt here without user intent? ask password
-                std::string pw;
-                if (!prompt_sudo_password(pw)) {
-                    show_error(tr("Kan bestand niet lezen", "Could not read file"), err);
-                    return;
-                }
-                auto cmd = wrap_sudo_cmd({"/bin/sh", "-c", "cat -- " + shell_quote(path)}, true, false);
-                auto r = run_command_with_optional_sudo_password(cmd, pw);
-                if (r.exit_code != 0) {
-                    show_error(tr("Kan bestand niet lezen", "Could not read file"), trim(r.error).empty() ? err : trim(r.error));
-                    return;
-                }
-                content = r.output;
+            std::error_code ec;
+            const bool missing = !std::filesystem::exists(path, ec);
+            if (missing && editable) {
+                // Nieuw/bestaan-nog-niet bestand: open editor met optioneel skelet; opslaan maakt het bestand aan.
+                content = initial_content_if_missing;
+                err.clear();
             } else {
-                auto cmd = wrap_sudo_cmd({"/bin/sh", "-c", "cat -- " + shell_quote(path)}, false, true);
-                auto r = run_command_capture(cmd);
-                if (r.exit_code != 0) {
-                    show_error(tr("Kan bestand niet lezen", "Could not read file"), trim(r.error).empty() ? err : trim(r.error));
-                    return;
+                // Try reading via sudo cat (some setups restrict permissions)
+                if (sudo_needs_password()) {
+                    // Can't prompt here without user intent? ask password
+                    std::string pw;
+                    if (!prompt_sudo_password(pw)) {
+                        show_error(tr("Kan bestand niet lezen", "Could not read file"), err);
+                        return;
+                    }
+                    auto cmd = wrap_sudo_cmd({"/bin/sh", "-c", "cat -- " + shell_quote(path)}, true, false);
+                    auto r = run_command_with_optional_sudo_password(cmd, pw);
+                    if (r.exit_code != 0) {
+                        show_error(tr("Kan bestand niet lezen", "Could not read file"), trim(r.error).empty() ? err : trim(r.error));
+                        return;
+                    }
+                    content = r.output;
+                } else {
+                    auto cmd = wrap_sudo_cmd({"/bin/sh", "-c", "cat -- " + shell_quote(path)}, false, true);
+                    auto r = run_command_capture(cmd);
+                    if (r.exit_code != 0) {
+                        show_error(tr("Kan bestand niet lezen", "Could not read file"), trim(r.error).empty() ? err : trim(r.error));
+                        return;
+                    }
+                    content = r.output;
                 }
-                content = r.output;
             }
         }
 
@@ -1093,9 +1507,183 @@ private:
         config_windows_.push_back(std::move(win));
     }
 
-    void show_license_window() {
+    void on_new_config_file() {
+        try {
+            Gtk::Dialog dialog(tr("Nieuw configuratiebestand", "New configuration file"), *this, true);
+            dialog.add_button(tr("Annuleren", "Cancel"), Gtk::RESPONSE_CANCEL);
+            dialog.add_button(tr("Aanmaken en openen", "Create and open"), Gtk::RESPONSE_OK);
+            dialog.set_default_response(Gtk::RESPONSE_OK);
+            dialog.set_border_width(10);
+
+            auto* area = dialog.get_content_area();
+            area->set_spacing(8);
+
+            auto* info = Gtk::manage(new Gtk::Label(tr("Kies een map en bestandsnaam voor een nieuw .nix of .flake bestand.", "Choose a folder and filename for a new .nix or .flake file.")));
+            info->set_xalign(0.0f);
+            info->set_line_wrap(true);
+            area->pack_start(*info, Gtk::PACK_SHRINK);
+
+            auto* folder_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+            auto* folder_label = Gtk::manage(new Gtk::Label(tr("Map:", "Folder:")));
+            folder_label->set_xalign(0.0f);
+            folder_row->pack_start(*folder_label, Gtk::PACK_SHRINK);
+            auto* folder_entry = Gtk::manage(new Gtk::Entry());
+            folder_entry->set_hexpand(true);
+            std::string start_dir = "/etc/nixos";
+            std::error_code ec;
+            if (!std::filesystem::is_directory(start_dir, ec)) {
+                const char* home = std::getenv("HOME");
+                start_dir = (home && *home && std::filesystem::is_directory(home, ec)) ? std::string(home) : std::string("/");
+            }
+            // Gebruik map van huidig pad als dat bruikbaar is
+            {
+                const std::string cur = trim(config_path_entry_.get_text());
+                std::error_code ec2;
+                if (!cur.empty()) {
+                    std::filesystem::path cp(cur);
+                    std::filesystem::path d = std::filesystem::is_directory(cp, ec2) ? cp : cp.parent_path();
+                    if (!d.empty() && std::filesystem::is_directory(d, ec2)) start_dir = d.string();
+                }
+            }
+            folder_entry->set_text(start_dir);
+            folder_row->pack_start(*folder_entry, Gtk::PACK_EXPAND_WIDGET);
+            area->pack_start(*folder_row, Gtk::PACK_SHRINK);
+
+            auto* name_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+            auto* name_label = Gtk::manage(new Gtk::Label(tr("Bestandsnaam:", "Filename:")));
+            name_label->set_xalign(0.0f);
+            name_row->pack_start(*name_label, Gtk::PACK_SHRINK);
+            auto* name_entry = Gtk::manage(new Gtk::Entry());
+            name_entry->set_hexpand(true);
+            name_entry->set_text("new-config.nix");
+            name_row->pack_start(*name_entry, Gtk::PACK_EXPAND_WIDGET);
+            area->pack_start(*name_row, Gtk::PACK_SHRINK);
+
+            auto* type_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+            auto* type_label = Gtk::manage(new Gtk::Label(tr("Type:", "Type:")));
+            type_label->set_xalign(0.0f);
+            type_row->pack_start(*type_label, Gtk::PACK_SHRINK);
+            Gtk::ComboBoxText type_combo;
+            type_combo.append("nix", ".nix");
+            type_combo.append("flake", ".flake");
+            type_combo.set_active_id("nix");
+            type_row->pack_start(type_combo, Gtk::PACK_SHRINK);
+            area->pack_start(*type_row, Gtk::PACK_SHRINK);
+
+            auto* hint = Gtk::manage(new Gtk::Label(tr("Het bestand wordt nog niet op schijf aangemaakt totdat je in de editor op Opslaan klikt.", "The file is not created on disk until you click Save in the editor.")));
+            hint->set_xalign(0.0f);
+            hint->set_line_wrap(true);
+            hint->get_style_context()->add_class("dim-label");
+            area->pack_start(*hint, Gtk::PACK_SHRINK);
+
+            // Auto-adjust extension when type changes (only for simple names)
+            type_combo.signal_changed().connect([&]() {
+                std::string name = trim(name_entry->get_text());
+                if (name.empty()) name = "new-config";
+                std::filesystem::path p(name);
+                std::string ext = type_combo.get_active_id() == "flake" ? ".flake" : ".nix";
+                std::string stem = p.stem().string();
+                if (stem.empty()) stem = "new-config";
+                // If user typed path fragments, keep basename only
+                name_entry->set_text(stem + ext);
+            });
+
+            dialog.show_all_children();
+            if (dialog.run() != Gtk::RESPONSE_OK) return;
+
+            std::string folder = trim(folder_entry->get_text());
+            std::string name = trim(name_entry->get_text());
+            const std::string ext = type_combo.get_active_id() == "flake" ? ".flake" : ".nix";
+            if (folder.empty()) folder = start_dir;
+            if (name.empty()) name = std::string("new-config") + ext;
+
+            // sanitize: only filename, no slashes
+            if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
+                show_error(tr("Ongeldige bestandsnaam", "Invalid filename"),
+                           tr("Gebruik alleen een bestandsnaam, geen pad.", "Use only a filename, not a path."));
+                return;
+            }
+
+            // Ensure extension
+            if (ext == ".nix") {
+                if (!(name.size() >= 4 && name.substr(name.size() - 4) == ".nix")) name += ".nix";
+            } else {
+                if (!(name.size() >= 6 && name.substr(name.size() - 6) == ".flake")) name += ".flake";
+            }
+
+            std::filesystem::path full = std::filesystem::path(folder) / name;
+            std::error_code ec3;
+            if (std::filesystem::exists(full, ec3)) {
+                if (!confirm(tr("Bestand bestaat al", "File already exists"),
+                             tr("Dit bestand bestaat al. Wil je het openen in de editor?", "This file already exists. Do you want to open it in the editor?"))) {
+                    return;
+                }
+                config_path_entry_.set_text(full.string());
+                open_config_window(true);
+                return;
+            }
+
+            config_path_entry_.set_text(full.string());
+            // Open editor met standaard skelet; daadwerkelijke creatie gebeurt bij Opslaan (met sudo indien nodig).
+            const std::string skeleton = (ext == ".flake") ? default_nixos_flake_skeleton() : default_nixos_config_skeleton();
+            open_config_window(true, skeleton);
+        } catch (const std::exception& e) {
+            show_error(tr("Kon nieuw bestand niet voorbereiden", "Could not prepare new file"), Glib::ustring(e.what()));
+        } catch (...) {
+            show_error(tr("Kon nieuw bestand niet voorbereiden", "Could not prepare new file"),
+                       tr("Onbekende fout.", "Unknown error."));
+        }
+    }
+
+    void show_firewall_rules_window() {
+        if (command_running_) return;
+
+        std::string sudo_password;
+        bool needs_pw = firewall_use_sudo_.get_active() && sudo_needs_password();
+        if (needs_pw) {
+            if (!prompt_sudo_password(sudo_password)) {
+                set_status(tr("Geannuleerd.", "Cancelled."));
+                return;
+            }
+        }
+
+        auto run_show = [this](const std::string& pw) -> CommandResult {
+            std::string tool = find_program("nixos-firewall-tool");
+            if (tool.empty()) tool = "nixos-firewall-tool";
+            std::vector<std::string> base = {tool, "show"};
+            bool needs_pw = firewall_use_sudo_.get_active() && !pw.empty();
+            auto cmd = firewall_use_sudo_.get_active() ? wrap_sudo_cmd(base, needs_pw, !needs_pw) : base;
+            if (firewall_use_sudo_.get_active() && pw.empty() && sudo_needs_password()) {
+                // should not happen, but keep safe
+            }
+            return run_command_with_optional_sudo_password(cmd, pw);
+        };
+
+        auto format_result = [](const CommandResult& result) -> std::string {
+            std::string text = result.output;
+            std::string err = trim(result.error);
+            if (result.exit_code != 0 && !err.empty()) {
+                if (!text.empty() && text.back() != '\n') text += "\n";
+                text += "\n[stderr]\n" + err + "\n";
+            }
+            if (trim(text).empty()) {
+                if (result.exit_code != 0 && !err.empty()) {
+                    text = err;
+                } else {
+                    text = tr("(Geen uitvoer ontvangen van nixos-firewall-tool show)", "(No output received from nixos-firewall-tool show)");
+                }
+                if (result.exit_code != 0) {
+                    text += std::string("\n") + tr("Exit code: ", "Exit code: ") + std::to_string(result.exit_code);
+                }
+            }
+            return text;
+        };
+
+        auto result = run_show(needs_pw ? sudo_password : "");
+        const std::string text = format_result(result);
+
         auto win = std::make_unique<Gtk::Window>();
-        win->set_title(tr("GNU General Public License", "GNU General Public License"));
+        win->set_title(tr("Firewall-regels", "Firewall rules"));
         win->set_transient_for(*this);
         win->set_default_size(900, 700);
         win->set_border_width(8);
@@ -1103,26 +1691,186 @@ private:
         auto* box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
         win->add(*box);
 
+        auto* header_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+        box->pack_start(*header_row, Gtk::PACK_SHRINK);
+        auto* title = Gtk::manage(new Gtk::Label(tr("Uitvoer van: nixos-firewall-tool show", "Output of: nixos-firewall-tool show")));
+        title->set_xalign(0.0f);
+        header_row->pack_start(*title, Gtk::PACK_EXPAND_WIDGET);
+
+        auto* paned = Gtk::manage(new Gtk::Paned(Gtk::ORIENTATION_VERTICAL));
+        box->pack_start(*paned, Gtk::PACK_EXPAND_WIDGET);
+
+        // Boven: ruwe uitvoer
         auto* scrolled = Gtk::manage(new Gtk::ScrolledWindow());
         scrolled->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
-        box->pack_start(*scrolled, Gtk::PACK_EXPAND_WIDGET);
-
         auto buffer = Gtk::TextBuffer::create();
-        buffer->set_text(GPL3_TEXT);
-
+        buffer->set_text(text);
         auto* view = Gtk::manage(new Gtk::TextView(buffer));
         view->set_editable(false);
         view->set_cursor_visible(false);
         view->set_monospace(true);
-        view->set_wrap_mode(Gtk::WRAP_WORD_CHAR);
+        view->set_wrap_mode(Gtk::WRAP_NONE);
         view->set_left_margin(10);
         view->set_right_margin(10);
         view->set_top_margin(10);
         view->set_bottom_margin(10);
         scrolled->add(*view);
+        paned->pack1(*scrolled, true, false);
+
+        // Onder: door gebruiker toegevoegde regels uit Nixonator-config (alleen overzicht)
+        auto* bottom = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+        paned->pack2(*bottom, false, false);
+
+        auto* detected_label = Gtk::manage(new Gtk::Label(
+            tr("Door jou via Nixonator toegevoegde poortregels (opgeslagen in configuratie):", "Port rules you added via Nixonator (saved in configuration):")));
+        detected_label->set_xalign(0.0f);
+        bottom->pack_start(*detected_label, Gtk::PACK_SHRINK);
+
+        auto* detected_hint = Gtk::manage(new Gtk::Label(
+            tr("Deze lijst toont regels die in de Nixonator-config zijn opgeslagen. Voeg regels toe via 'Poort openen' in het Firewall-tabblad. Selecteer een regel en gebruik 'Verwijder regel' om hem uit de actieve firewall én uit de Nixonator-config te verwijderen. Na een reboot/firewall-reload kun je opgeslagen regels opnieuw toepassen met 'Opgeslagen regels opnieuw toepassen'.",
+               "This list shows rules saved in the Nixonator config. Add rules via 'Open port' in the Firewall tab. Select a rule and use 'Remove rule' to remove it from the active firewall and from the Nixonator config. After a reboot/firewall reload you can reapply saved rules with 'Reapply saved rules'.")));
+        detected_hint->set_xalign(0.0f);
+        detected_hint->set_line_wrap(true);
+        detected_hint->get_style_context()->add_class("dim-label");
+        bottom->pack_start(*detected_hint, Gtk::PACK_SHRINK);
+
+        struct RuleCols : public Gtk::TreeModel::ColumnRecord {
+            Gtk::TreeModelColumn<Glib::ustring> proto;
+            Gtk::TreeModelColumn<Glib::ustring> port;
+            Gtk::TreeModelColumn<Glib::ustring> icmp_type;
+            Gtk::TreeModelColumn<Glib::ustring> ip;
+            Gtk::TreeModelColumn<Glib::ustring> dst_ip;
+            Gtk::TreeModelColumn<Glib::ustring> stateful;
+            Gtk::TreeModelColumn<bool> stateful_bool;
+            Gtk::TreeModelColumn<Glib::ustring> ctstate;
+            Gtk::TreeModelColumn<Glib::ustring> source;
+            RuleCols() { add(proto); add(port); add(icmp_type); add(ip); add(dst_ip); add(stateful); add(stateful_bool); add(ctstate); add(source); }
+        };
+        auto cols = std::make_shared<RuleCols>();
+        auto store = Gtk::ListStore::create(*cols);
+        auto* tree = Gtk::manage(new Gtk::TreeView(store));
+        tree->append_column(tr("Protocol", "Protocol"), cols->proto);
+        tree->append_column(tr("Poort", "Port"), cols->port);
+        tree->append_column(tr("ICMP-type", "ICMP type"), cols->icmp_type);
+        tree->append_column(tr("Bron-IP", "Source IP"), cols->ip);
+        tree->append_column(tr("Doel-IP", "Destination IP"), cols->dst_ip);
+        tree->append_column(tr("Stateful", "Stateful"), cols->stateful);
+        tree->append_column(tr("CT state", "CT state"), cols->ctstate);
+        tree->append_column(tr("Regel/bron", "Rule/source"), cols->source);
+        tree->get_selection()->set_mode(Gtk::SELECTION_SINGLE);
+        if (auto* c0 = tree->get_column(0)) { c0->set_min_width(90); c0->set_resizable(true); }
+        if (auto* c1 = tree->get_column(1)) { c1->set_min_width(90); c1->set_resizable(true); }
+        if (auto* c2 = tree->get_column(2)) { c2->set_min_width(140); c2->set_resizable(true); }
+        if (auto* c3 = tree->get_column(3)) { c3->set_min_width(180); c3->set_resizable(true); }
+        if (auto* c4 = tree->get_column(4)) { c4->set_min_width(180); c4->set_resizable(true); }
+
+        auto* rules_scroll = Gtk::manage(new Gtk::ScrolledWindow());
+        rules_scroll->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+        rules_scroll->set_min_content_height(140);
+        rules_scroll->add(*tree);
+        bottom->pack_start(*rules_scroll, Gtk::PACK_EXPAND_WIDGET);
+
+        auto parse_rules = [this, cols, store](const std::string&) {
+            store->clear();
+            for (const auto& r : firewall_user_rules_) {
+                auto row = *store->append();
+                row[cols->proto] = r.proto;
+                row[cols->port] = r.port;
+                row[cols->icmp_type] = r.icmp_type;
+                row[cols->ip] = r.ip;
+                row[cols->dst_ip] = r.dst_ip;
+                row[cols->stateful] = r.stateful ? tr("ja", "yes") : tr("nee", "no");
+                row[cols->stateful_bool] = r.stateful;
+                row[cols->ctstate] = r.ctstate;
+                row[cols->source] = tr("Opgeslagen in Nixonator-config", "Saved in Nixonator config");
+            }
+        };
+        parse_rules(text);
 
         auto* btn_box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
         box->pack_start(*btn_box, Gtk::PACK_SHRINK);
+
+        auto* refresh_btn = Gtk::manage(new Gtk::Button(tr("Vernieuwen", "Refresh")));
+        refresh_btn->signal_clicked().connect([this, buffer, parse_rules, run_show, format_result]() {
+            std::string pw;
+            bool needs_pw_now = firewall_use_sudo_.get_active() && sudo_needs_password();
+            if (needs_pw_now && !prompt_sudo_password(pw)) return;
+            auto res = run_show(needs_pw_now ? pw : "");
+            std::string t = format_result(res);
+            buffer->set_text(t);
+            parse_rules(t);
+        });
+        btn_box->pack_start(*refresh_btn, Gtk::PACK_SHRINK);
+
+        auto* remove_btn = Gtk::manage(new Gtk::Button(tr("Verwijder regel", "Remove rule")));
+        remove_btn->get_style_context()->add_class("destructive-action");
+        remove_btn->signal_clicked().connect([this, tree, cols, buffer, parse_rules, run_show, format_result]() {
+            auto sel = tree->get_selection();
+            if (!sel) return;
+            auto it = sel->get_selected();
+            if (!it) {
+                show_error(tr("Geen regel geselecteerd", "No rule selected"),
+                           tr("Selecteer eerst een regel uit de lijst.", "Select a rule from the list first."));
+                return;
+            }
+            auto row = *it;
+            FirewallUserRule rule;
+            rule.proto = normalize_firewall_proto(Glib::ustring(row[cols->proto]));
+            rule.port = normalize_firewall_port(Glib::ustring(row[cols->port]));
+            rule.ip = normalize_firewall_ip(Glib::ustring(row[cols->ip]));
+            rule.dst_ip = normalize_firewall_ip(Glib::ustring(row[cols->dst_ip]));
+            rule.stateful = static_cast<bool>(row[cols->stateful_bool]);
+            rule.ctstate = rule.stateful ? normalize_firewall_ctstate(Glib::ustring(row[cols->ctstate])) : "";
+            rule.icmp_type = rule.proto == "icmp" ? normalize_firewall_icmp_type(Glib::ustring(row[cols->icmp_type])) : "";
+            if (rule.proto == "icmp") rule.port.clear();
+
+            std::ostringstream msg;
+            msg << tr("Deze regel verwijderen uit de actieve firewall en uit de Nixonator-config?", "Remove this rule from the active firewall and from the Nixonator config?") << "\n\n";
+            msg << tr("Protocol: ", "Protocol: ") << rule.proto << "\n";
+            if (!rule.port.empty()) msg << tr("Poort: ", "Port: ") << rule.port << "\n";
+            if (!rule.icmp_type.empty()) msg << tr("ICMP-type: ", "ICMP type: ") << rule.icmp_type << "\n";
+            if (!rule.ip.empty()) msg << tr("Bron-IP: ", "Source IP: ") << rule.ip << "\n";
+            if (!rule.dst_ip.empty()) msg << tr("Doel-IP: ", "Destination IP: ") << rule.dst_ip << "\n";
+            if (rule.stateful) {
+                msg << tr("Stateful: ja", "Stateful: yes") << "\n";
+                if (!rule.ctstate.empty()) msg << tr("CT state: ", "CT state: ") << rule.ctstate << "\n";
+            }
+            if (!confirm(tr("Regel verwijderen?", "Remove rule?"), msg.str())) return;
+
+            std::string sudo_password;
+            bool needs_pw = firewall_use_sudo_.get_active() && sudo_needs_password();
+            if (needs_pw) {
+                if (!prompt_sudo_password(sudo_password)) {
+                    set_status(tr("Geannuleerd.", "Cancelled."));
+                    return;
+                }
+            }
+
+            auto base = firewall_command_for_rule("remove", rule.proto, rule.port, rule.ip, rule.dst_ip,
+                                                  rule.stateful, rule.ctstate, rule.icmp_type);
+            auto cmd = firewall_use_sudo_.get_active() ? wrap_sudo_cmd(base, needs_pw, !needs_pw) : base;
+            auto result = run_command_with_optional_sudo_password(cmd, needs_pw ? sudo_password : "");
+
+            // Refresh the "show" output pane so the user can see current state.
+            auto show_res = run_show(needs_pw ? sudo_password : "");
+            buffer->set_text(format_result(show_res));
+
+            if (result.exit_code != 0) {
+                std::string err = trim(result.error);
+                if (err.empty()) err = trim(result.output);
+                if (err.empty()) err = tr("Onbekende fout.", "Unknown error.");
+                show_error(tr("Regel verwijderen mislukt", "Failed to remove rule"), err);
+                parse_rules("");
+                return;
+            }
+
+            remove_firewall_user_rule(rule);
+            save_app_config();
+            parse_rules("");
+            set_status(tr("Regel verwijderd uit firewall en configuratie.", "Rule removed from firewall and configuration."));
+        });
+        btn_box->pack_start(*remove_btn, Gtk::PACK_SHRINK);
+
         auto* close_btn = Gtk::manage(new Gtk::Button(tr("Sluiten", "Close")));
         close_btn->signal_clicked().connect([w = win.get()]() { w->hide(); });
         btn_box->pack_end(*close_btn, Gtk::PACK_SHRINK);
@@ -1221,7 +1969,7 @@ private:
     void load_app_config() {
         // Defaults (used on first start or missing config)
         set_app_language(AppLanguage::English);
-        ConfigEditorWindow::shared_font_size_pt() = 16;
+        ConfigEditorWindow::shared_font_size_pt() = 10;
         ConfigEditorWindow::shared_font_family() = "Monospace";
         set_theme_mode("system");
         saved_window_width_ = 980;
@@ -1286,6 +2034,8 @@ private:
                             int fs = std::stoi(value);
                             if (fs >= 8 && fs <= 32) ui_font_size_pt_ = fs;
                         } catch (...) {}
+                    } else if (key == "firewall_user_rules") {
+                        load_firewall_user_rules_from_string(value);
                     }
                 }
             }
@@ -1316,7 +2066,7 @@ private:
 
         int width = saved_window_width_;
         int height = saved_window_height_;
-        // If window is already realized, prefer current actual size.
+        // Bij reeds voor gedefineerde vensters heeft de standaard afmeting de voorkeur.
         if (const_cast<NixonatorWindow*>(this)->get_realized()) {
             const_cast<NixonatorWindow*>(this)->get_size(width, height);
         }
@@ -1338,6 +2088,7 @@ private:
         out << "window_height=" << height << "\n";
         out << "config_window_width=" << ConfigEditorWindow::shared_window_width() << "\n";
         out << "config_window_height=" << ConfigEditorWindow::shared_window_height() << "\n";
+        out << "firewall_user_rules=" << serialize_firewall_user_rules() << "\n";
         out.flush();
         if (!out.good()) {
             out.close();
@@ -1348,7 +2099,7 @@ private:
 
         std::filesystem::rename(tmp, path, ec);
         if (ec) {
-            // Fallback: try direct write if rename failed (e.g. cross-device oddities)
+            // Fallback: Probeer direct schrijven als herbenoemen faalt.
             std::filesystem::remove(tmp, ec);
             std::ofstream out2(path, std::ios::out | std::ios::trunc);
             if (!out2.good()) return;
@@ -1363,6 +2114,7 @@ private:
             out2 << "window_height=" << height << "\n";
             out2 << "config_window_width=" << ConfigEditorWindow::shared_window_width() << "\n";
             out2 << "config_window_height=" << ConfigEditorWindow::shared_window_height() << "\n";
+            out2 << "firewall_user_rules=" << serialize_firewall_user_rules() << "\n";
         }
     }
 
@@ -1380,7 +2132,7 @@ private:
         set_theme_mode(current_theme_mode());
 
         const auto installed_fonts = get_installed_font_families();
-        // Rebuild font lists to guarantee only installed fonts are shown.
+        // Herbouw lettertypes om alleen geinstalleerde fonts te garanderen.
         ui_font_combo_.remove_all();
         config_font_family_combo_.remove_all();
         for (const auto& name : installed_fonts) {
@@ -1425,7 +2177,7 @@ private:
         auto settings = Gtk::Settings::get_default();
         if (!settings) return;
         if (!theme_notify_conn_.connected()) {
-            // Should not happen, but avoid issues.
+            // Is funky en zou niet moeten gebeuren maar het voorkomt fouten.
         }
 
         if (theme_notify_conn_.connected()) theme_notify_conn_.block(true);
@@ -1512,12 +2264,35 @@ private:
             main_notebook_.set_tab_label_text(*main_notebook_.get_nth_page(2), tr("Instellingen", "Settings"));
             main_notebook_.set_tab_label_text(*main_notebook_.get_nth_page(3), tr("Info", "Info"));
         }
-        if (system_notebook_.get_n_pages() >= 4) {
+        if (system_notebook_.get_n_pages() >= 5) {
             system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(0), tr("Generaties", "Generations"));
             system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(1), "Rebuild");
             system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(2), tr("Configuratie", "Configuration"));
             system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(3), tr("Kanalen", "Channels"));
+            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(4), tr("Firewall", "Firewall"));
         }
+        if (system_notebook_.get_n_pages() >= 6) {
+            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(5), tr("Statistieken", "Statistics"));
+        }
+        if (stats_title_label_) {
+            stats_title_label_->set_markup(tr("<span size='15000' weight='bold'>Systeemstatistieken</span>", "<span size='15000' weight='bold'>System statistics</span>"));
+        }
+        if (stats_subtitle_label_) {
+            stats_subtitle_label_->set_text(tr("Overzicht van schijf-, geheugen- en processorgebruik", "Overview of disk, memory and CPU usage"));
+        }
+        const Glib::ustring stat_titles[] = {
+            tr("Gebruikte ruimte voor generaties", "Used space for generations"),
+            tr("Generaties", "Generations"),
+            tr("Geheugen", "Memory"),
+            tr("Processor", "Processor"),
+            tr("Systeemschijf", "System disk"),
+            tr("Laatst bijgewerkt", "Last updated")
+        };
+        for (size_t i = 0; i < stats_card_title_labels_.size() && i < sizeof(stat_titles) / sizeof(stat_titles[0]); ++i) {
+            stats_card_title_labels_[i]->set_markup(Glib::ustring("<b>") + Glib::Markup::escape_text(stat_titles[i]) + "</b>");
+        }
+        if (stats_refresh_button_) stats_refresh_button_->set_label(tr("Vernieuwen", "Refresh"));
+        if (stats_loaded_) schedule_statistics_refresh();
 
         // Settings
         if (settings_title_label_) settings_title_label_->set_markup(tr("<span size='16000' weight='bold'>Instellingen</span>", "<span size='16000' weight='bold'>Settings</span>"));
@@ -1582,7 +2357,38 @@ private:
         if (config_browse_button_) config_browse_button_->set_label(tr("Bladeren...", "Browse..."));
         if (config_view_button_) config_view_button_->set_label(tr("Bekijken", "View"));
         if (config_edit_button_) config_edit_button_->set_label(tr("Bewerken", "Edit"));
+        if (config_new_button_) config_new_button_->set_label(tr("Nieuw bestand...", "New file..."));
         if (config_note_label_) config_note_label_->set_text(tr("Bewerken gebruikt een apart venster met nvim-achtige kleuren. Opslaan schrijft het bestand terug via sudo (met GUI-wachtwoordprompt indien nodig).", "Editing uses a separate window with Neovim-like colors. Saving writes the file back via sudo (with a GUI password prompt if needed)."));
+
+        // Firewall
+        if (firewall_desc_label_) firewall_desc_label_->set_text(tr("Open firewallpoorten via de actieve NixOS-firewall (iptables/nixos-fw). Aangepaste regels worden in de Nixonator-config opgeslagen en kunnen na een herstart/firewall-reload opnieuw worden toegepast.", "Open firewall ports via the active NixOS firewall (iptables/nixos-fw). Custom rules are saved in the Nixonator config and can be reapplied after a restart/firewall reload."));
+        if (firewall_action_frame_) firewall_action_frame_->set_label(tr("Firewall-actie", "Firewall action"));
+        if (firewall_protocol_label_) firewall_protocol_label_->set_text(tr("Protocol:", "Protocol:"));
+        if (firewall_icmp_type_label_) firewall_icmp_type_label_->set_text(tr("ICMP-type:", "ICMP type:"));
+        rebuild_firewall_icmp_type_combo();
+        if (firewall_port_label_) firewall_port_label_->set_text(tr("Poort:", "Port:"));
+        if (firewall_ip_label_) firewall_ip_label_->set_text(tr("Bron-IP (optioneel):", "Source IP (optional):"));
+        if (firewall_dst_ip_label_) firewall_dst_ip_label_->set_text(tr("Doel-IP (optioneel):", "Destination IP (optional):"));
+        if (firewall_ctstate_label_) firewall_ctstate_label_->set_text(tr("CT state(s) (optioneel):", "CT state(s) (optional):"));
+        firewall_port_entry_.set_placeholder_text(tr("bijv. 443", "e.g. 443"));
+        firewall_ip_entry_.set_placeholder_text(tr("bijv. 192.168.1.10 of 10.0.0.0/24", "e.g. 192.168.1.10 or 10.0.0.0/24"));
+        firewall_dst_ip_entry_.set_placeholder_text(tr("bijv. 10.0.0.5 of 10.0.0.0/24", "e.g. 10.0.0.5 or 10.0.0.0/24"));
+        firewall_ctstate_add_button_.set_label(tr("Toevoegen", "Add"));
+        firewall_ctstate_clear_button_.set_label(tr("Wissen", "Clear"));
+        firewall_ctstate_selected_label_.set_tooltip_text(tr("Geselecteerde CT states voor deze regel", "Selected CT states for this rule"));
+        refresh_firewall_ctstate_selected_label();
+        firewall_stateful_.set_label(tr("Stateful regel", "Stateful rule"));
+        firewall_use_sudo_.set_label(tr("Als root uitvoeren (sudo)", "Run as root (sudo)"));
+        if (firewall_cmd_title_) firewall_cmd_title_->set_text(tr("Commando:", "Command:"));
+        firewall_open_button_.set_label(tr("Poort openen", "Open port"));
+        firewall_reset_button_.set_label(tr("Firewall resetten", "Reset firewall"));
+        firewall_help_button_.set_label(tr("Help", "Help"));
+        firewall_show_button_.set_label(tr("Regels tonen", "Show rules"));
+        firewall_apply_saved_button_.set_label(tr("Opgeslagen regels opnieuw toepassen", "Reapply saved rules"));
+        firewall_cancel_button_.set_label(tr("Stoppen", "Stop"));
+        if (firewall_clear_button_) firewall_clear_button_->set_label(tr("Uitvoer wissen", "Clear output"));
+        if (firewall_output_frame_) firewall_output_frame_->set_label(tr("Uitvoer", "Output"));
+        if (firewall_note_label_) firewall_note_label_->set_text(tr("Regels worden toegepast via iptables/nftables op de NixOS-firewall (nixos-fw). Aangepaste regels die je via Nixonator toevoegt worden opgeslagen in de Nixonator-config; gebruik 'Opgeslagen regels opnieuw toepassen' na een reboot of firewall-reload. Voor blijvende regels kun je ze ook in configuration.nix opnemen. Sommige acties vereisen sudo.", "Rules are applied via iptables/nftables to the NixOS firewall (nixos-fw). Custom rules you add via Nixonator are saved in the Nixonator config; use 'Reapply saved rules' after a reboot or firewall reload. For permanent rules, also add them to configuration.nix. Some actions require sudo."));
         if (config_tip_label_) config_tip_label_->set_text(tr("Tip: op flake-systemen kan je configuratie ook elders staan (bijv. /etc/nixos/flake.nix of een repo-pad).", "Tip: on flake-based systems your configuration may be elsewhere (e.g. /etc/nixos/flake.nix or a repo path)."));
 
         // Channels
@@ -1625,7 +2431,7 @@ private:
             "Tip: 'nix-collect-garbage -d' also removes old generations (except those still referenced). If sudo is needed, Nixonator will ask for your password in a GUI window."));
 
         // Info
-        if (info_version_label_) info_version_label_->set_markup(tr("<span size='18000'>Versie 1.1</span>", "<span size='18000'>Version 1.1</span>"));
+        if (info_version_label_) info_version_label_->set_markup(tr("<span size='18000'>Versie 2.0</span>", "<span size='18000'>Version 2.0</span>"));
         if (info_author_label_) info_author_label_->set_markup(tr("<span size='16000'>Gemaakt door Nix-Coder.</span>", "<span size='16000'>Made by Nix-Coder.</span>"));
         if (info_year_label_) info_year_label_->set_markup(tr("<span size='15000'>Copyright (c) 2026 - 2027</span>", "<span size='15000'>Copyright (c) 2026 - 2027</span>"));
         if (info_email_label_) info_email_label_->set_markup("<span size='14000'>pinguin_force@hotmail.com</span>");
@@ -1807,7 +2613,7 @@ private:
         box->pack_start(*title, Gtk::PACK_SHRINK);
 
         info_version_label_ = Gtk::manage(new Gtk::Label());
-        info_version_label_->set_markup("<span size='18000'>Versie 1.1</span>");
+        info_version_label_->set_markup("<span size='18000'>Versie 2.0</span>");
         info_version_label_->set_xalign(0.5f);
         info_version_label_->set_justify(Gtk::JUSTIFY_CENTER);
         box->pack_start(*info_version_label_, Gtk::PACK_SHRINK);
@@ -1838,6 +2644,60 @@ private:
         box->pack_start(*info_license_button_, Gtk::PACK_SHRINK);
 
         return outer;
+    }
+
+    void show_license_window() {
+        const Glib::ustring license_text = (GPL3_TEXT && *GPL3_TEXT)
+            ? Glib::ustring(GPL3_TEXT)
+            : Glib::ustring("GNU General Public License v3 (GPLv3)\n\nLicense text could not be loaded.");
+
+        auto win = std::make_unique<Gtk::Window>();
+        win->set_title(tr("Licentie (GPLv3)", "License (GPLv3)"));
+        win->set_transient_for(*this);
+        win->set_modal(false);
+        win->set_default_size(900, 700);
+
+        auto* outer = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+        outer->set_border_width(10);
+        win->add(*outer);
+
+        auto* info = Gtk::manage(new Gtk::Label(tr("Nixonator is gelicenseerd onder GNU GPL v3 (of later).", "Nixonator is licensed under GNU GPL v3 (or later).")));
+        info->set_xalign(0.0f);
+        info->set_line_wrap(true);
+        outer->pack_start(*info, Gtk::PACK_SHRINK);
+
+        auto* scrolled = Gtk::manage(new Gtk::ScrolledWindow());
+        scrolled->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+        outer->pack_start(*scrolled, Gtk::PACK_EXPAND_WIDGET);
+
+        auto* view = Gtk::manage(new Gtk::TextView());
+        view->set_editable(false);
+        view->set_cursor_visible(false);
+        view->set_monospace(true);
+        view->set_wrap_mode(Gtk::WRAP_WORD_CHAR);
+        view->set_left_margin(10);
+        view->set_right_margin(10);
+        view->set_top_margin(10);
+        view->set_bottom_margin(10);
+        view->get_buffer()->set_text(license_text);
+        scrolled->add(*view);
+
+        auto* btn_box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+        outer->pack_start(*btn_box, Gtk::PACK_SHRINK);
+        btn_box->pack_end(*Gtk::manage(new Gtk::Label("")), Gtk::PACK_EXPAND_WIDGET);
+        auto* close_btn = Gtk::manage(new Gtk::Button(tr("Sluiten", "Close")));
+        close_btn->signal_clicked().connect([w = win.get()]() { w->hide(); });
+        btn_box->pack_start(*close_btn, Gtk::PACK_SHRINK);
+
+        win->signal_hide().connect([this]() {
+            for (auto it = info_windows_.begin(); it != info_windows_.end(); ) {
+                if (!(*it)->get_visible()) it = info_windows_.erase(it);
+                else ++it;
+            }
+        });
+
+        win->show_all();
+        info_windows_.push_back(std::move(win));
     }
 
     Gtk::Widget* build_cleanup_page() {
@@ -1943,12 +2803,14 @@ private:
     Gtk::TextView& active_output_view() {
         if (active_task_ == ActiveTask::Cleanup) return cleanup_output_view_;
         if (active_task_ == ActiveTask::Channels) return channels_output_view_;
+        if (active_task_ == ActiveTask::Firewall) return firewall_output_view_;
         return output_view_;
     }
 
     Glib::RefPtr<Gtk::TextBuffer> active_output_buffer() {
         if (active_task_ == ActiveTask::Cleanup) return cleanup_output_buffer_;
         if (active_task_ == ActiveTask::Channels) return channels_output_buffer_;
+        if (active_task_ == ActiveTask::Firewall) return firewall_output_buffer_;
         return output_buffer_;
     }
 
@@ -1964,11 +2826,900 @@ private:
         if (output_buffer_) output_buffer_->set_text("");
         if (cleanup_output_buffer_) cleanup_output_buffer_->set_text("");
         if (channels_output_buffer_) channels_output_buffer_->set_text("");
+        if (firewall_output_buffer_) firewall_output_buffer_->set_text("");
     }
 
     void clear_active_output() {
         auto buf = active_output_buffer();
         if (buf) buf->set_text("");
+    }
+
+    Gtk::Widget* build_firewall_page() {
+        auto* box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
+        box->set_border_width(10);
+
+        firewall_desc_label_ = Gtk::manage(new Gtk::Label(
+            "Open firewallpoorten via de actieve NixOS-firewall (iptables/nixos-fw). Aangepaste regels worden in de Nixonator-config opgeslagen en kunnen na een herstart/firewall-reload opnieuw worden toegepast."));
+        firewall_desc_label_->set_xalign(0.0f);
+        firewall_desc_label_->set_line_wrap(true);
+        box->pack_start(*firewall_desc_label_, Gtk::PACK_SHRINK);
+
+        firewall_action_frame_ = Gtk::manage(new Gtk::Frame("Firewall-actie"));
+        box->pack_start(*firewall_action_frame_, Gtk::PACK_SHRINK);
+        auto* grid = Gtk::manage(new Gtk::Grid());
+        grid->set_row_spacing(8);
+        grid->set_column_spacing(8);
+        grid->set_border_width(8);
+        firewall_action_frame_->add(*grid);
+
+        firewall_protocol_label_ = Gtk::manage(new Gtk::Label("Protocol:"));
+        firewall_protocol_label_->set_xalign(0.0f);
+        grid->attach(*firewall_protocol_label_, 0, 0, 1, 1);
+
+        firewall_protocol_combo_.remove_all();
+        firewall_protocol_combo_.append("tcp", "TCP");
+        firewall_protocol_combo_.append("udp", "UDP");
+        firewall_protocol_combo_.append("icmp", "ICMP");
+        firewall_protocol_combo_.set_active_id("tcp");
+        firewall_protocol_combo_.signal_changed().connect([this]() {
+            update_firewall_protocol_controls();
+            update_firewall_command_preview();
+        });
+        grid->attach(firewall_protocol_combo_, 1, 0, 1, 1);
+
+        firewall_icmp_type_label_ = Gtk::manage(new Gtk::Label("ICMP-type:"));
+        firewall_icmp_type_label_->set_xalign(0.0f);
+        firewall_icmp_type_label_->set_no_show_all(true);
+        grid->attach(*firewall_icmp_type_label_, 2, 0, 1, 1);
+
+        firewall_icmp_type_combo_.set_no_show_all(true);
+        rebuild_firewall_icmp_type_combo();
+        firewall_icmp_type_combo_.signal_changed().connect(sigc::mem_fun(*this, &NixonatorWindow::update_firewall_command_preview));
+        grid->attach(firewall_icmp_type_combo_, 3, 0, 1, 1);
+
+        firewall_port_label_ = Gtk::manage(new Gtk::Label("Poort:"));
+        firewall_port_label_->set_xalign(0.0f);
+        firewall_port_label_->set_no_show_all(true);
+        grid->attach(*firewall_port_label_, 0, 1, 1, 1);
+
+        firewall_port_entry_.set_placeholder_text("bijv. 443");
+        firewall_port_entry_.set_input_purpose(Gtk::INPUT_PURPOSE_DIGITS);
+        firewall_port_entry_.set_no_show_all(true);
+        firewall_port_entry_.signal_changed().connect(sigc::mem_fun(*this, &NixonatorWindow::update_firewall_command_preview));
+        grid->attach(firewall_port_entry_, 1, 1, 1, 1);
+
+        firewall_ip_label_ = Gtk::manage(new Gtk::Label("Bron-IP (optioneel):"));
+        firewall_ip_label_->set_xalign(0.0f);
+        grid->attach(*firewall_ip_label_, 0, 2, 1, 1);
+        firewall_ip_entry_.set_placeholder_text("bijv. 192.168.1.10 of 10.0.0.0/24");
+        firewall_ip_entry_.signal_changed().connect(sigc::mem_fun(*this, &NixonatorWindow::update_firewall_command_preview));
+        grid->attach(firewall_ip_entry_, 1, 2, 1, 1);
+
+        firewall_dst_ip_label_ = Gtk::manage(new Gtk::Label("Doel-IP (optioneel):"));
+        firewall_dst_ip_label_->set_xalign(0.0f);
+        grid->attach(*firewall_dst_ip_label_, 0, 3, 1, 1);
+        firewall_dst_ip_entry_.set_placeholder_text("bijv. 10.0.0.5 of 10.0.0.0/24");
+        firewall_dst_ip_entry_.signal_changed().connect(sigc::mem_fun(*this, &NixonatorWindow::update_firewall_command_preview));
+        grid->attach(firewall_dst_ip_entry_, 1, 3, 1, 1);
+
+        firewall_stateful_.set_active(false);
+        firewall_stateful_.signal_toggled().connect([this]() {
+            update_firewall_ctstate_controls();
+            update_firewall_command_preview();
+        });
+        grid->attach(firewall_stateful_, 0, 4, 1, 1);
+
+        firewall_ctstate_label_ = Gtk::manage(new Gtk::Label("CT state(s) (optioneel):"));
+        firewall_ctstate_label_->set_xalign(0.0f);
+        grid->attach(*firewall_ctstate_label_, 0, 5, 1, 1);
+
+        auto* ct_box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+        grid->attach(*ct_box, 1, 5, 1, 1);
+        firewall_ctstate_combo_.remove_all();
+        for (const auto& st : supported_firewall_ctstates()) {
+            firewall_ctstate_combo_.append(st, st);
+        }
+        firewall_ctstate_combo_.set_active_id("NEW");
+        ct_box->pack_start(firewall_ctstate_combo_, Gtk::PACK_SHRINK);
+        firewall_ctstate_add_button_.signal_clicked().connect([this]() {
+            add_selected_firewall_ctstate();
+            update_firewall_ctstate_controls();
+        });
+        ct_box->pack_start(firewall_ctstate_add_button_, Gtk::PACK_SHRINK);
+        firewall_ctstate_clear_button_.signal_clicked().connect([this]() {
+            clear_selected_firewall_ctstates();
+            update_firewall_ctstate_controls();
+        });
+        ct_box->pack_start(firewall_ctstate_clear_button_, Gtk::PACK_SHRINK);
+        firewall_ctstate_selected_label_.set_xalign(0.0f);
+        firewall_ctstate_selected_label_.set_ellipsize(Pango::ELLIPSIZE_END);
+        firewall_ctstate_selected_label_.set_selectable(true);
+        firewall_ctstate_selected_label_.set_tooltip_text(tr("Geselecteerde CT states voor deze regel", "Selected CT states for this rule"));
+        ct_box->pack_start(firewall_ctstate_selected_label_, Gtk::PACK_EXPAND_WIDGET);
+        refresh_firewall_ctstate_selected_label();
+        update_firewall_ctstate_controls();
+
+        firewall_use_sudo_.set_active(true);
+        firewall_use_sudo_.signal_toggled().connect(sigc::mem_fun(*this, &NixonatorWindow::update_firewall_command_preview));
+        grid->attach(firewall_use_sudo_, 0, 6, 2, 1);
+
+        auto* preview_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+        box->pack_start(*preview_row, Gtk::PACK_SHRINK);
+        firewall_cmd_title_ = Gtk::manage(new Gtk::Label("Commando:"));
+        preview_row->pack_start(*firewall_cmd_title_, Gtk::PACK_SHRINK);
+        firewall_cmd_preview_.set_xalign(0.0f);
+        firewall_cmd_preview_.set_selectable(true);
+        firewall_cmd_preview_.set_ellipsize(Pango::ELLIPSIZE_END);
+        preview_row->pack_start(firewall_cmd_preview_, Gtk::PACK_EXPAND_WIDGET);
+
+        auto* actions = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+        box->pack_start(*actions, Gtk::PACK_SHRINK);
+
+        firewall_open_button_.get_style_context()->add_class("suggested-action");
+        firewall_open_button_.signal_clicked().connect([this]() { on_firewall_action("open"); });
+        actions->pack_start(firewall_open_button_, Gtk::PACK_SHRINK);
+
+        firewall_reset_button_.get_style_context()->add_class("destructive-action");
+        firewall_reset_button_.signal_clicked().connect([this]() { on_firewall_action("reset"); });
+        actions->pack_start(firewall_reset_button_, Gtk::PACK_SHRINK);
+
+        firewall_help_button_.signal_clicked().connect([this]() { on_firewall_action("help"); });
+        actions->pack_start(firewall_help_button_, Gtk::PACK_SHRINK);
+
+        firewall_show_button_.signal_clicked().connect(sigc::mem_fun(*this, &NixonatorWindow::show_firewall_rules_window));
+        actions->pack_start(firewall_show_button_, Gtk::PACK_SHRINK);
+
+        firewall_apply_saved_button_.signal_clicked().connect(sigc::mem_fun(*this, &NixonatorWindow::on_apply_saved_firewall_rules));
+        actions->pack_start(firewall_apply_saved_button_, Gtk::PACK_SHRINK);
+
+        firewall_cancel_button_.set_sensitive(false);
+        firewall_cancel_button_.signal_clicked().connect(sigc::mem_fun(*this, &NixonatorWindow::on_cancel_clicked));
+        actions->pack_start(firewall_cancel_button_, Gtk::PACK_SHRINK);
+
+        firewall_clear_button_ = Gtk::manage(new Gtk::Button("Uitvoer wissen"));
+        firewall_clear_button_->signal_clicked().connect([this]() { if (firewall_output_buffer_) firewall_output_buffer_->set_text(""); });
+        actions->pack_end(*firewall_clear_button_, Gtk::PACK_SHRINK);
+
+        firewall_output_frame_ = Gtk::manage(new Gtk::Frame("Uitvoer"));
+        box->pack_start(*firewall_output_frame_, Gtk::PACK_EXPAND_WIDGET);
+        auto* scrolled = Gtk::manage(new Gtk::ScrolledWindow());
+        scrolled->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+        firewall_output_frame_->add(*scrolled);
+
+        firewall_output_buffer_ = Gtk::TextBuffer::create();
+        firewall_output_view_.set_buffer(firewall_output_buffer_);
+        firewall_output_view_.set_editable(false);
+        firewall_output_view_.set_monospace(true);
+        firewall_output_view_.set_wrap_mode(Gtk::WRAP_WORD_CHAR);
+        firewall_output_view_.set_left_margin(6);
+        firewall_output_view_.set_right_margin(6);
+        firewall_output_view_.set_top_margin(6);
+        firewall_output_view_.set_bottom_margin(6);
+        scrolled->add(firewall_output_view_);
+
+        firewall_note_label_ = Gtk::manage(new Gtk::Label(
+            "Regels worden toegepast via iptables/nftables op de NixOS-firewall (nixos-fw). Aangepaste regels die je via Nixonator toevoegt worden opgeslagen in de Nixonator-config; gebruik 'Opgeslagen regels opnieuw toepassen' na een reboot of firewall-reload. Voor blijvende regels kun je ze ook in configuration.nix opnemen. Sommige acties vereisen sudo."));
+        firewall_note_label_->set_xalign(0.0f);
+        firewall_note_label_->set_line_wrap(true);
+        firewall_note_label_->get_style_context()->add_class("dim-label");
+        box->pack_start(*firewall_note_label_, Gtk::PACK_SHRINK);
+
+        update_firewall_protocol_controls();
+        update_firewall_command_preview();
+        return box;
+    }
+
+    static bool firewall_path_exists(const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::exists(p, ec);
+    }
+
+    static std::string firewall_backend_name() {
+        // Same detection as nixos-firewall-tool itself.
+        if (firewall_path_exists("/etc/systemd/system/firewall.service")) return "iptables";
+        if (firewall_path_exists("/etc/systemd/system/nftables.service")) return "nftables";
+        return "iptables";
+    }
+
+    static bool firewall_ip_is_ipv6(const std::string& ip) {
+        return ip.find(':') != std::string::npos;
+    }
+
+    static bool firewall_ip_family_mismatch(const std::string& src, const std::string& dst) {
+        return !src.empty() && !dst.empty() &&
+               firewall_ip_is_ipv6(src) != firewall_ip_is_ipv6(dst);
+    }
+
+    struct FirewallIcmpTypeInfo {
+        const char* name;
+        bool ipv4;
+        bool ipv6;
+    };
+
+    static const std::vector<FirewallIcmpTypeInfo>& supported_firewall_icmp_types() {
+        static const std::vector<FirewallIcmpTypeInfo> types = {
+            {"echo-request", true, true},
+            {"echo-reply", true, true},
+            {"destination-unreachable", true, true},
+            {"time-exceeded", true, true},
+            {"parameter-problem", true, true},
+            {"redirect", true, true},
+            {"source-quench", true, false},
+            {"timestamp-request", true, false},
+            {"timestamp-reply", true, false},
+            {"address-mask-request", true, false},
+            {"address-mask-reply", true, false},
+            {"router-advertisement", true, true},
+            {"router-solicitation", true, true},
+            {"packet-too-big", false, true},
+            {"neighbour-solicitation", false, true},
+            {"neighbour-advertisement", false, true},
+            {"router-renumbering", false, true},
+        };
+        return types;
+    }
+
+    static std::string normalize_firewall_icmp_type(std::string type) {
+        type = to_lower_copy(trim(type));
+        if (type.empty()) return "";
+        for (const auto& t : supported_firewall_icmp_types()) {
+            if (type == t.name) return type;
+        }
+        return "";
+    }
+
+    static bool firewall_icmp_type_supported(const std::string& type, bool ipv6) {
+        if (type.empty()) return true;
+        for (const auto& t : supported_firewall_icmp_types()) {
+            if (type == t.name) return ipv6 ? t.ipv6 : t.ipv4;
+        }
+        return false;
+    }
+
+    static bool firewall_proto_uses_port(const std::string& proto) {
+        return proto != "icmp";
+    }
+
+    static bool firewall_ip_family_is_ipv6(const std::string& ip, const std::string& dst_ip) {
+        if (!ip.empty()) return firewall_ip_is_ipv6(ip);
+        return firewall_ip_is_ipv6(dst_ip);
+    }
+
+    static void firewall_family_plan(const std::string& ip, const std::string& dst_ip,
+                                     const std::string& icmp_type, bool& use_ipv4,
+                                     bool& use_ipv6) {
+        const bool has_address = !ip.empty() || !dst_ip.empty();
+        if (has_address) {
+            const bool v6 = firewall_ip_family_is_ipv6(ip, dst_ip);
+            use_ipv4 = !v6;
+            use_ipv6 = v6;
+        } else {
+            use_ipv4 = true;
+            use_ipv6 = true;
+        }
+        if (!icmp_type.empty()) {
+            use_ipv4 = use_ipv4 && firewall_icmp_type_supported(icmp_type, false);
+            use_ipv6 = use_ipv6 && firewall_icmp_type_supported(icmp_type, true);
+        }
+    }
+
+    static bool firewall_icmp_family_mismatch(const std::string& ip, const std::string& dst_ip,
+                                              const std::string& icmp_type) {
+        if (icmp_type.empty()) return false;
+        if (ip.empty() && dst_ip.empty()) return false;
+        return !firewall_icmp_type_supported(icmp_type, firewall_ip_family_is_ipv6(ip, dst_ip));
+    }
+
+    static bool firewall_rule_is_advanced(const std::string& proto, const std::string& ip,
+                                          const std::string& dst_ip, bool stateful,
+                                          const std::string& icmp_type) {
+        return proto == "icmp" || !ip.empty() || !dst_ip.empty() || stateful || !icmp_type.empty();
+    }
+
+    static std::string firewall_ctstate_for_command(const std::string& ctstate) {
+        return ctstate.empty() ? std::string("NEW,ESTABLISHED,RELATED") : ctstate;
+    }
+
+    static std::string firewall_xtables_rule_for_family(const std::string& action,
+                                                        const std::string& proto,
+                                                        const std::string& port,
+                                                        const std::string& ip,
+                                                        const std::string& dst_ip,
+                                                        bool stateful,
+                                                        const std::string& ctstate,
+                                                        const std::string& icmp_type,
+                                                        bool ipv6) {
+        const std::string op = (action == "check") ? "-C" : ((action == "delete") ? "-D" : "-I");
+        std::string rule = "-p ";
+        if (proto == "icmp") rule += ipv6 ? "ipv6-icmp" : "icmp";
+        else rule += proto;
+        if (!ip.empty()) rule += " -s " + ip;
+        if (!dst_ip.empty()) rule += " -d " + dst_ip;
+        if (stateful) rule += " -m conntrack --ctstate " + firewall_ctstate_for_command(ctstate);
+        if (proto == "icmp") {
+            if (!icmp_type.empty()) {
+                rule += ipv6 ? " --icmpv6-type " : " --icmp-type ";
+                rule += icmp_type;
+            }
+        } else {
+            // Include the protocol match module (-m tcp/udp) so the rule spec matches
+            // what iptables stores/expects.
+            rule += " -m " + proto;
+            rule += " --dport " + port;
+        }
+        rule += " -j nixos-fw-accept";
+        return op + " nixos-fw " + rule;
+    }
+
+    // Apply/remove rules via iptables/ip6tables in the NixOS firewall chain (nixos-fw).
+    // This works alongside the NixOS firewall (iptables backend). "open" is idempotent
+    // (safe to reapply saved rules after reboot/firewall reload). "remove" is tolerant:
+    // if the rule is not present it succeeds so stale config entries can be cleaned up.
+    static std::string firewall_xtables_script(const std::string& action, const std::string& proto,
+                                               const std::string& port, const std::string& ip,
+                                               const std::string& dst_ip, bool stateful,
+                                               const std::string& ctstate,
+                                               const std::string& icmp_type) {
+        std::string ipt = find_program("iptables");
+        if (ipt.empty()) ipt = "iptables";
+        std::string ip6 = find_program("ip6tables");
+        if (ip6.empty()) ip6 = "ip6tables";
+        const std::string ipt_cmd = shell_quote(ipt);
+        const std::string ip6_cmd = shell_quote(ip6);
+
+        bool use_ipv4 = false;
+        bool use_ipv6 = false;
+        firewall_family_plan(ip, dst_ip, icmp_type, use_ipv4, use_ipv6);
+
+        auto make_open_cmd = [&](const std::string& bin, bool ipv6) -> std::string {
+            const std::string rule = firewall_xtables_rule_for_family("open", proto, port, ip, dst_ip,
+                                                                       stateful, ctstate, icmp_type, ipv6);
+            const std::string full = bin + " -w " + rule;
+            // Idempotent open: only insert if not already present. This makes
+            // "reapply saved rules" safe and avoids duplicate iptables rules.
+            const std::string check_rule = firewall_xtables_rule_for_family("check", proto, port, ip, dst_ip,
+                                                                             stateful, ctstate, icmp_type, ipv6);
+            return bin + " -w " + check_rule + " >/dev/null 2>&1 || " + full;
+        };
+
+        auto make_remove_cmd = [&](const std::string& bin, bool ipv6) -> std::string {
+            const std::string del_rule = firewall_xtables_rule_for_family("delete", proto, port, ip, dst_ip,
+                                                                           stateful, ctstate, icmp_type, ipv6);
+            const std::string full = bin + " -w " + del_rule;
+            // Tolerate missing rule (already removed / reboot / different params) so
+            // the saved config entry can still be removed.
+            std::string cmd = "err=$(" + full + " 2>&1) || { "
+                              "if [ -n \"$err\" ]; then "
+                              "case \"$err\" in "
+                              "*'Bad rule'*|*'does a matching rule exist'*|*'No chain/target/match by that name'*|*'No chain/target/match'*) "
+                              "echo 'nixonator: rule not found in active firewall (already removed).'; exit 0 ;; "
+                              "*) printf '%s\\n' \"$err\" >&2; exit 1 ;; "
+                              "esac; "
+                              "fi; }";
+            return cmd;
+        };
+
+        if (action != "open" && action != "remove") {
+            return "echo 'nixonator: unsupported firewall action' >&2; exit 1";
+        }
+
+        std::vector<std::string> commands;
+        if (use_ipv4) commands.push_back((action == "open") ? make_open_cmd(ipt_cmd, false) : make_remove_cmd(ipt_cmd, false));
+        if (use_ipv6) commands.push_back((action == "open") ? make_open_cmd(ip6_cmd, true) : make_remove_cmd(ip6_cmd, true));
+        if (commands.empty()) {
+            return "echo 'nixonator: no applicable address family for this rule' >&2; exit 1";
+        }
+        std::string script;
+        for (size_t i = 0; i < commands.size(); ++i) {
+            if (i) script += " && ";
+            script += commands[i];
+        }
+        return script;
+    }
+
+    static std::string firewall_key_hash(const std::string& s) {
+        unsigned long long h = 1469598103934665603ULL;
+        for (unsigned char c : s) {
+            h ^= static_cast<unsigned long long>(c);
+            h *= 1099511628211ULL;
+        }
+        std::ostringstream os;
+        os << std::hex << h;
+        return os.str();
+    }
+
+    static std::string firewall_nft_comment_key(const std::string& proto, const std::string& port,
+                                                const std::string& ip, const std::string& dst_ip,
+                                                bool stateful, const std::string& ctstate,
+                                                const std::string& icmp_type) {
+        std::string key = "nixonator-" + proto;
+        if (!port.empty()) key += "-" + port;
+        std::string ipkey = ip;
+        for (char& c : ipkey) {
+            if (c == ':' || c == '/' || c == '.') c = '_';
+        }
+        if (!ipkey.empty()) key += "-" + ipkey;
+        std::string dstkey = dst_ip;
+        for (char& c : dstkey) {
+            if (c == ':' || c == '/' || c == '.') c = '_';
+        }
+        if (!dstkey.empty()) key += "-d-" + dstkey;
+        if (proto == "icmp" && !icmp_type.empty()) key += "-icmp-" + icmp_type;
+        if (stateful) {
+            std::string st = firewall_ctstate_for_command(ctstate);
+            for (char& c : st) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (c == ',') c = '_';
+            }
+            key += "-ct-" + st;
+        }
+        // nft comments are length-limited; fall back to a stable hash for long
+        // (typically IPv6 + conntrack) rule descriptions.
+        if (key.size() > 120) {
+            const std::string eff_ct = stateful ? firewall_ctstate_for_command(ctstate) : "";
+            const std::string qual = proto + "|" + port + "|" + ip + "|" + dst_ip + "|" +
+                                     (stateful ? "1" : "0") + "|" + eff_ct + "|" + icmp_type;
+            key = "nixonator-" + proto + "-h-" + firewall_key_hash(qual);
+        }
+        return key;
+    }
+
+    static std::string firewall_nft_rule_expr(const std::string& proto, const std::string& port,
+                                              const std::string& ip, const std::string& dst_ip,
+                                              bool stateful, const std::string& ctstate,
+                                              const std::string& icmp_type, const std::string& key,
+                                              bool ipv6) {
+        std::string expr;
+        if (!ip.empty()) {
+            expr += std::string(ipv6 ? "ip6" : "ip") + " saddr " + ip + " ";
+        }
+        if (!dst_ip.empty()) {
+            expr += std::string(ipv6 ? "ip6" : "ip") + " daddr " + dst_ip + " ";
+        }
+        if (proto == "icmp") {
+            if (!icmp_type.empty()) {
+                expr += std::string(ipv6 ? "icmpv6" : "icmp") + " type " + icmp_type + " ";
+            } else {
+                expr += std::string("meta l4proto ") + (ipv6 ? "ipv6-icmp" : "icmp") + " ";
+            }
+        } else {
+            expr += proto + " dport " + port + " ";
+        }
+        if (stateful) {
+            std::string st = firewall_ctstate_for_command(ctstate);
+            for (char& c : st) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            std::string list;
+            std::stringstream ss(st);
+            std::string cur;
+            while (std::getline(ss, cur, ',')) {
+                cur = trim(cur);
+                if (cur.empty()) continue;
+                if (!list.empty()) list += ", ";
+                list += cur;
+            }
+            expr += "ct state { " + list + " } ";
+        }
+        expr += "accept comment \"" + key + "\"";
+        return expr;
+    }
+
+    std::vector<std::string> firewall_command_for_rule(const std::string& action,
+                                                       const std::string& proto_in,
+                                                       const std::string& port_in,
+                                                       const std::string& ip_in,
+                                                       const std::string& dst_ip_in,
+                                                       bool stateful,
+                                                       const std::string& ctstate_in,
+                                                       const std::string& icmp_type_in) const {
+        std::string tool = find_program("nixos-firewall-tool");
+        if (tool.empty()) tool = "nixos-firewall-tool";
+        std::string nft = find_program("nft");
+        if (nft.empty()) nft = "nft";
+        const std::string nft_cmd = shell_quote(nft);
+        const std::string proto = normalize_firewall_proto(proto_in.empty() ? "tcp" : proto_in);
+        const std::string port = normalize_firewall_port(port_in);
+        const std::string ip = normalize_firewall_ip(ip_in);
+        const std::string dst_ip = normalize_firewall_ip(dst_ip_in);
+        const std::string ctstate = stateful ? normalize_firewall_ctstate(ctstate_in) : "";
+        const std::string icmp_type = proto == "icmp" ? normalize_firewall_icmp_type(icmp_type_in) : "";
+
+        if (action == "help") return {tool, "--help"};
+
+        if (action == "reset") {
+            if (firewall_backend_name() == "nftables") {
+                // nixos-firewall-tool only flushes its temporary port set, so also
+                // remove the advanced rules we inserted into the input chain.
+                std::string script = shell_quote(tool) + " reset || true; ";
+                script += "while :; do ";
+                script += "h=$(" + nft_cmd + " -a list chain inet nixos-fw input 2>/dev/null | awk '/comment \"nixonator-/ {print $NF; exit}'); ";
+                script += "[ -z \"$h\" ] && break; ";
+                script += nft_cmd + " delete rule inet nixos-fw input handle \"$h\" || break; ";
+                script += "done";
+                return {"sh", "-c", script};
+            }
+            return {tool, "reset"};
+        }
+
+        if (action != "open" && action != "remove") return {tool, "--help"};
+
+        // Use direct backend commands (iptables/nftables) so rules integrate
+        // predictably with the active NixOS firewall backend and can be
+        // re-applied from Nixonator's saved config.
+
+        bool use_ipv4 = false;
+        bool use_ipv6 = false;
+        firewall_family_plan(ip, dst_ip, icmp_type, use_ipv4, use_ipv6);
+
+        if (firewall_backend_name() == "nftables") {
+            const std::string key = firewall_nft_comment_key(proto, port, ip, dst_ip, stateful, ctstate, icmp_type);
+            if (action == "open") {
+                std::vector<std::string> commands;
+                if (use_ipv4) {
+                    const std::string expr = firewall_nft_rule_expr(proto, port, ip, dst_ip, stateful,
+                                                                    ctstate, icmp_type, key, false);
+                    // Skip insert if an identical Nixonator-tagged rule already exists (idempotent reapply).
+                    commands.push_back(
+                        "if " + nft_cmd + " -a list chain inet nixos-fw input 2>/dev/null | grep -Fq 'comment \"" + key + "\"'; then "
+                        "echo 'nixonator: rule already present (" + key + ")'; "
+                        "else " + nft_cmd + " insert rule inet nixos-fw input " + expr + "; fi");
+                }
+                if (use_ipv6) {
+                    const std::string expr = firewall_nft_rule_expr(proto, port, ip, dst_ip, stateful,
+                                                                    ctstate, icmp_type, key, true);
+                    commands.push_back(
+                        "if " + nft_cmd + " -a list chain inet nixos-fw input 2>/dev/null | grep -Fq 'comment \"" + key + "\"'; then "
+                        "echo 'nixonator: rule already present (" + key + ")'; "
+                        "else " + nft_cmd + " insert rule inet nixos-fw input " + expr + "; fi");
+                }
+                if (commands.empty()) {
+                    return {"sh", "-c", "echo 'nixonator: no applicable address family for this rule' >&2; exit 1"};
+                }
+                std::string script;
+                for (size_t i = 0; i < commands.size(); ++i) {
+                    if (i) script += " && ";
+                    script += commands[i];
+                }
+                return {"sh", "-c", script};
+            }
+
+            // remove: delete matching tagged rule(s); tolerate "not found" so config can be cleaned.
+            std::string script;
+            script += "count=0; ";
+            script += "while :; do ";
+            script += "h=$(" + nft_cmd + " -a list chain inet nixos-fw input 2>/dev/null | awk '/comment \"" + key + "\"/ {print $NF; exit}'); ";
+            script += "[ -z \"$h\" ] && break; ";
+            script += nft_cmd + " delete rule inet nixos-fw input handle \"$h\" || exit 1; ";
+            script += "count=$((count+1)); ";
+            script += "done; ";
+            script += "if [ \"$count\" -eq 0 ]; then echo 'nixonator: rule not found in active firewall (already removed).'; else echo \"nixonator: removed $count rule(s) from active firewall.\"; fi";
+            return {"sh", "-c", script};
+        }
+
+        return {"sh", "-c", firewall_xtables_script(action, proto, port, ip, dst_ip, stateful, ctstate, icmp_type)};
+    }
+
+    std::vector<std::string> build_firewall_command(const std::string& action, bool use_sudo_password_stdin, bool sudo_non_interactive) const {
+        const std::string proto = normalize_firewall_proto(firewall_protocol_combo_.get_active_id().empty() ? "tcp" : firewall_protocol_combo_.get_active_id());
+        const std::string port = normalize_firewall_port(firewall_port_entry_.get_text());
+        const std::string ip = normalize_firewall_ip(firewall_ip_entry_.get_text());
+        const std::string dst_ip = normalize_firewall_ip(firewall_dst_ip_entry_.get_text());
+        const bool stateful = firewall_stateful_.get_active();
+        const std::string ctstate = stateful ? normalize_firewall_ctstate(selected_firewall_ctstate_string()) : "";
+        const std::string icmp_type = proto == "icmp"
+            ? normalize_firewall_icmp_type(firewall_icmp_type_combo_.get_active_id())
+            : "";
+
+        auto base = firewall_command_for_rule(action, proto, port, ip, dst_ip, stateful, ctstate, icmp_type);
+        if (firewall_use_sudo_.get_active() && action != "help") {
+            return wrap_sudo_cmd(base, use_sudo_password_stdin, sudo_non_interactive);
+        }
+        return base;
+    }
+
+    static std::vector<std::string> supported_firewall_ctstates() {
+        return {"NEW", "ESTABLISHED", "RELATED", "INVALID", "UNTRACKED"};
+    }
+
+    static std::string join_firewall_ctstates(const std::vector<std::string>& states) {
+        std::string out;
+        for (size_t i = 0; i < states.size(); ++i) {
+            if (i) out += ",";
+            out += states[i];
+        }
+        return out;
+    }
+
+    static std::vector<std::string> parse_firewall_ctstates(const std::string& s) {
+        std::vector<std::string> out;
+        std::string norm = normalize_firewall_ctstate(s);
+        if (norm.empty()) return out;
+        std::stringstream ss(norm);
+        std::string cur;
+        while (std::getline(ss, cur, ',')) {
+            cur = trim(cur);
+            if (cur.empty()) continue;
+            if (std::find(out.begin(), out.end(), cur) == out.end()) out.push_back(cur);
+        }
+        return out;
+    }
+
+    void refresh_firewall_ctstate_selected_label() {
+        if (firewall_selected_ctstates_.empty()) {
+            firewall_ctstate_selected_label_.set_text(tr("(geen)", "(none)"));
+        } else {
+            firewall_ctstate_selected_label_.set_text(join_firewall_ctstates(firewall_selected_ctstates_));
+        }
+    }
+
+    void set_firewall_ctstates_from_string(const std::string& s) {
+        firewall_selected_ctstates_ = parse_firewall_ctstates(s);
+        refresh_firewall_ctstate_selected_label();
+    }
+
+    std::string selected_firewall_ctstate_string() const {
+        return join_firewall_ctstates(firewall_selected_ctstates_);
+    }
+
+    void add_selected_firewall_ctstate() {
+        const std::string v = normalize_firewall_ctstate(firewall_ctstate_combo_.get_active_id().empty()
+                                                         ? firewall_ctstate_combo_.get_active_text()
+                                                         : firewall_ctstate_combo_.get_active_id());
+        if (v.empty()) return;
+        for (const auto& e : firewall_selected_ctstates_) if (e == v) return;
+        firewall_selected_ctstates_.push_back(v);
+        refresh_firewall_ctstate_selected_label();
+        update_firewall_command_preview();
+    }
+
+    void clear_selected_firewall_ctstates() {
+        firewall_selected_ctstates_.clear();
+        refresh_firewall_ctstate_selected_label();
+        update_firewall_command_preview();
+    }
+
+    void update_firewall_ctstate_controls() {
+        const bool on = firewall_stateful_.get_active() && !command_running_;
+        firewall_ctstate_combo_.set_sensitive(on);
+        firewall_ctstate_add_button_.set_sensitive(on);
+        firewall_ctstate_clear_button_.set_sensitive(on && !firewall_selected_ctstates_.empty());
+        if (!firewall_stateful_.get_active()) {
+            firewall_selected_ctstates_.clear();
+            refresh_firewall_ctstate_selected_label();
+        }
+    }
+
+    std::string selected_firewall_icmp_type() const {
+        return normalize_firewall_icmp_type(firewall_icmp_type_combo_.get_active_id());
+    }
+
+    void set_firewall_icmp_type_from_string(const std::string& type) {
+        const std::string norm = normalize_firewall_icmp_type(type);
+        if (norm.empty()) {
+            firewall_icmp_type_combo_.set_active(0);
+        } else {
+            firewall_icmp_type_combo_.set_active_id(norm);
+        }
+    }
+
+    void rebuild_firewall_icmp_type_combo() {
+        // Normalize first: the "any type" entry has no stable id (its id is the
+        // localized label), so it must fall back to index 0 after a rebuild
+        // (e.g. after a language switch) instead of leaving the combo blank.
+        const std::string current = normalize_firewall_icmp_type(firewall_icmp_type_combo_.get_active_id());
+        firewall_icmp_type_combo_.remove_all();
+        firewall_icmp_type_combo_.append(tr("Alle ICMP-typen", "Any ICMP type"));
+        for (const auto& t : supported_firewall_icmp_types()) {
+            firewall_icmp_type_combo_.append(t.name, t.name);
+        }
+        if (current.empty()) firewall_icmp_type_combo_.set_active(0);
+        else firewall_icmp_type_combo_.set_active_id(current);
+        if (firewall_icmp_type_combo_.get_active_id().empty()) {
+            firewall_icmp_type_combo_.set_active(0);
+        }
+    }
+
+    void update_firewall_protocol_controls() {
+        const std::string proto = normalize_firewall_proto(
+            firewall_protocol_combo_.get_active_id().empty() ? "tcp"
+                                                             : firewall_protocol_combo_.get_active_id());
+        const bool icmp = (proto == "icmp");
+        if (firewall_port_label_) {
+            firewall_port_label_->set_visible(!icmp);
+            firewall_port_label_->set_sensitive(!command_running_);
+        }
+        firewall_port_entry_.set_visible(!icmp);
+        firewall_port_entry_.set_sensitive(!command_running_ && !icmp);
+        if (firewall_icmp_type_label_) {
+            firewall_icmp_type_label_->set_visible(icmp);
+            firewall_icmp_type_label_->set_sensitive(icmp && !command_running_);
+        }
+        firewall_icmp_type_combo_.set_visible(icmp);
+        firewall_icmp_type_combo_.set_sensitive(icmp && !command_running_);
+    }
+
+    void update_firewall_command_preview() {
+        const std::string proto = normalize_firewall_proto(
+            firewall_protocol_combo_.get_active_id().empty() ? "tcp"
+                                                             : firewall_protocol_combo_.get_active_id());
+        // Preview default to "open" when a port or ICMP is selected, else "help".
+        const std::string port = normalize_firewall_port(firewall_port_entry_.get_text());
+        const std::string action = (proto == "icmp" || !port.empty()) ? "open" : "help";
+        auto cmd = build_firewall_command(action, firewall_use_sudo_.get_active(), false);
+        firewall_cmd_preview_.set_text(join_command(cmd));
+    }
+
+    void on_apply_saved_firewall_rules() {
+        if (command_running_) return;
+        if (firewall_user_rules_.empty()) {
+            show_info(tr("Geen opgeslagen regels", "No saved rules"),
+                      tr("Er zijn geen door Nixonator opgeslagen firewallregels om toe te passen.",
+                         "There are no Nixonator-saved firewall rules to apply."));
+            return;
+        }
+
+        // Build a single script that (re)applies every saved rule. Open is
+        // idempotent (iptables -C check / nft comment check), so this is safe to
+        // run after reboot or a firewall reload.
+        std::string script;
+        script += "applied=0; failed=0; ";
+        for (const auto& r : firewall_user_rules_) {
+            auto cmd = firewall_command_for_rule("open", r.proto, r.port, r.ip, r.dst_ip, r.stateful, r.ctstate, r.icmp_type);
+            std::string one;
+            if (cmd.size() == 3 && cmd[0] == "sh" && cmd[1] == "-c") {
+                one = cmd[2];
+            } else {
+                one = join_command(cmd);
+            }
+            // Human-readable label for logs (kept simple/safe).
+            std::string label = r.proto;
+            if (!r.port.empty()) label += " " + r.port;
+            if (!r.ip.empty()) label += " src=" + r.ip;
+            if (!r.dst_ip.empty()) label += " dst=" + r.dst_ip;
+            if (r.proto == "icmp" && !r.icmp_type.empty()) label += " type=" + r.icmp_type;
+            if (r.stateful) {
+                label += " ctstate=" + (r.ctstate.empty() ? std::string("NEW,ESTABLISHED,RELATED") : r.ctstate);
+            }
+            script += "if ( " + one + " ); then applied=$((applied+1)); "
+                      "else echo \"nixonator: failed to apply rule: " + label + "\" >&2; failed=$((failed+1)); fi; ";
+        }
+        script += "echo \"nixonator: applied $applied saved rule(s), $failed failed\"; ";
+        script += "[ \"$failed\" -eq 0 ]";
+
+        std::vector<std::string> base = {"sh", "-c", script};
+
+        std::string sudo_password;
+        bool needs_pw = firewall_use_sudo_.get_active() && sudo_needs_password();
+        if (needs_pw) {
+            if (!prompt_sudo_password(sudo_password)) {
+                set_status(tr("Geannuleerd.", "Cancelled."));
+                return;
+            }
+        }
+        auto cmd = firewall_use_sudo_.get_active() ? wrap_sudo_cmd(base, needs_pw, !needs_pw) : base;
+
+        std::ostringstream confirm_msg;
+        confirm_msg << tr("Actie: ", "Action: ") << tr("Opgeslagen firewallregels opnieuw toepassen", "Reapply saved firewall rules") << "\n";
+        confirm_msg << tr("Aantal regels: ", "Number of rules: ") << firewall_user_rules_.size() << "\n";
+        if (firewall_use_sudo_.get_active()) {
+            confirm_msg << tr("Uitvoering: via sudo (wachtwoord via GUI)\n", "Execution: via sudo (password via GUI)\n");
+        }
+        confirm_msg << "\n" << tr("Commando:\n", "Command:\n") << join_command(cmd) << "\n\n" << tr("Wil je doorgaan?", "Do you want to continue?");
+        if (!confirm(tr("Firewall-actie starten?", "Start firewall action?"), confirm_msg.str())) return;
+
+        pending_firewall_action_ = "apply_saved";
+        pending_firewall_proto_.clear();
+        pending_firewall_port_.clear();
+        pending_firewall_ip_.clear();
+        pending_firewall_dst_ip_.clear();
+        pending_firewall_stateful_ = false;
+        pending_firewall_ctstate_.clear();
+        pending_firewall_icmp_type_.clear();
+        active_task_ = ActiveTask::Firewall;
+        start_command(cmd, tr("Opgeslagen firewallregels opnieuw toepassen", "Reapply saved firewall rules"), ActiveTask::Firewall, false, needs_pw, sudo_password);
+    }
+
+    void on_firewall_action(const std::string& action) {
+        if (command_running_) return;
+
+        const std::string proto = normalize_firewall_proto(
+            firewall_protocol_combo_.get_active_id().empty() ? "tcp"
+                                                             : firewall_protocol_combo_.get_active_id());
+        const bool icmp = (proto == "icmp");
+        const std::string port_raw = trim(firewall_port_entry_.get_text());
+        const std::string port = normalize_firewall_port(port_raw);
+        const std::string ip_raw = trim(firewall_ip_entry_.get_text());
+        const std::string ip = normalize_firewall_ip(ip_raw);
+        const std::string dst_raw = trim(firewall_dst_ip_entry_.get_text());
+        const std::string dst_ip = normalize_firewall_ip(dst_raw);
+        const std::string icmp_type = icmp ? selected_firewall_icmp_type() : "";
+        const bool stateful = firewall_stateful_.get_active();
+        const std::string ctstate_raw = trim(selected_firewall_ctstate_string());
+        const std::string ctstate = stateful ? normalize_firewall_ctstate(ctstate_raw) : "";
+
+        if (action == "open") {
+            if (!icmp && port.empty()) {
+                show_error(tr("Ongeldige poort", "Invalid port"), tr("Gebruik een geldig poortnummer (1-65535).", "Use a valid port number (1-65535)."));
+                return;
+            }
+            if (!ip_raw.empty() && ip.empty()) {
+                show_error(tr("Ongeldig IP-adres", "Invalid IP address"),
+                           tr("Gebruik een geldig IP-adres of CIDR (bijv. 192.168.1.10 of 10.0.0.0/24), of laat het veld leeg.",
+                              "Use a valid IP address or CIDR (e.g. 192.168.1.10 or 10.0.0.0/24), or leave the field empty."));
+                return;
+            }
+            if (!dst_raw.empty() && dst_ip.empty()) {
+                show_error(tr("Ongeldig IP-adres", "Invalid IP address"),
+                           tr("Gebruik een geldig doel-IP of CIDR, of laat het veld leeg.",
+                              "Use a valid IP address or CIDR, or leave empty."));
+                return;
+            }
+            if (firewall_ip_family_mismatch(ip, dst_ip)) {
+                show_error(tr("IP-familie komt niet overeen", "IP family mismatch"),
+                           tr("Bron- en doel-IP moeten dezelfde adresfamilie gebruiken (IPv4 of IPv6).",
+                              "Source and destination IP must use the same address family (IPv4 or IPv6)."));
+                return;
+            }
+            if (firewall_icmp_family_mismatch(ip, dst_ip, icmp_type)) {
+                show_error(tr("ICMP-type komt niet overeen met IP-familie", "ICMP type does not match the IP family"),
+                           tr("Het gekozen ICMP-type is niet beschikbaar voor de adresfamilie van het IP-adres (IPv4 of IPv6).",
+                              "The selected ICMP type is not available for the address family of the IP address (IPv4 or IPv6)."));
+                return;
+            }
+            if (stateful && !ctstate_raw.empty() && ctstate.empty()) {
+                show_error(tr("Ongeldige CT state", "Invalid CT state"),
+                           tr("Gebruik geldige conntrack states, bijvoorbeeld NEW,ESTABLISHED,RELATED (of laat leeg).",
+                              "Use valid conntrack states, for example NEW,ESTABLISHED,RELATED (or leave empty)."));
+                return;
+            }
+        }
+
+        std::string task_name;
+        if (action == "open") {
+            task_name = std::string("Firewall open ") + proto;
+            if (!icmp && !port.empty()) task_name += " " + port;
+            if (icmp && !icmp_type.empty()) task_name += " type " + icmp_type;
+        } else if (action == "reset") {
+            task_name = "Firewall reset";
+        } else {
+            task_name = "Firewall help";
+        }
+        if (action == "open" && !ip.empty()) task_name += " " + ip;
+        if (action == "open" && !dst_ip.empty()) task_name += " -> " + dst_ip;
+        if (action == "open" && stateful) {
+            task_name += " (stateful";
+            if (!ctstate.empty()) task_name += ", ctstate=" + ctstate;
+            task_name += ")";
+        }
+
+        std::string sudo_password;
+        bool needs_pw = firewall_use_sudo_.get_active() && action != "help" && sudo_needs_password();
+        if (needs_pw) {
+            if (!prompt_sudo_password(sudo_password)) {
+                set_status(tr("Geannuleerd.", "Cancelled."));
+                return;
+            }
+        }
+
+        auto cmd = build_firewall_command(action, needs_pw, firewall_use_sudo_.get_active() && action != "help" && !needs_pw);
+
+        std::ostringstream confirm_msg;
+        confirm_msg << tr("Actie: ", "Action: ") << task_name << "\n";
+        if (firewall_use_sudo_.get_active() && action != "help") {
+            confirm_msg << tr("Uitvoering: via sudo (wachtwoord via GUI)\n", "Execution: via sudo (password via GUI)\n");
+        }
+        confirm_msg << "\n" << tr("Commando:\n", "Command:\n") << join_command(cmd) << "\n\n" << tr("Wil je doorgaan?", "Do you want to continue?");
+        if (!confirm(tr("Firewall-actie starten?", "Start firewall action?"), confirm_msg.str())) return;
+
+        pending_firewall_action_ = action;
+        pending_firewall_proto_ = proto;
+        pending_firewall_port_ = port;
+        pending_firewall_ip_ = ip;
+        pending_firewall_dst_ip_ = dst_ip;
+        pending_firewall_stateful_ = stateful;
+        pending_firewall_ctstate_ = ctstate;
+        pending_firewall_icmp_type_ = icmp_type;
+        active_task_ = ActiveTask::Firewall;
+        start_command(cmd, task_name, ActiveTask::Firewall, false, needs_pw, sudo_password);
     }
 
     void show_error(const Glib::ustring& title, const Glib::ustring& message) {
@@ -2162,6 +3913,205 @@ private:
         gen_count_label_.set_text(ss.str());
     }
 
+    static std::string human_bytes(double bytes) {
+        static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
+        size_t i = 0;
+        while (bytes >= 1024.0 && i + 1 < sizeof(units) / sizeof(units[0])) {
+            bytes /= 1024.0;
+            ++i;
+        }
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(bytes >= 100.0 ? 0 : (bytes >= 10.0 ? 1 : 2)) << bytes << " " << units[i];
+        return os.str();
+    }
+
+    static bool read_statvfs_total_used(const std::string& path, double& total, double& used) {
+        struct statvfs st {};
+        if (::statvfs(path.c_str(), &st) != 0) return false;
+        const double block_size = static_cast<double>(st.f_frsize ? st.f_frsize : st.f_bsize);
+        total = block_size * static_cast<double>(st.f_blocks);
+        const double free_space = block_size * static_cast<double>(st.f_bfree);
+        used = total - free_space;
+        return true;
+    }
+
+    static bool read_memory_usage_kib(unsigned long long& used_kib, unsigned long long& total_kib) {
+        std::ifstream in("/proc/meminfo");
+        if (!in.good()) return false;
+        std::string key;
+        unsigned long long value = 0;
+        std::string unit;
+        unsigned long long mem_total = 0, mem_available = 0;
+        while (in >> key >> value >> unit) {
+            if (key == "MemTotal:") mem_total = value;
+            else if (key == "MemAvailable:") mem_available = value;
+        }
+        if (mem_total == 0) return false;
+        total_kib = mem_total;
+        used_kib = (mem_available <= mem_total) ? (mem_total - mem_available) : 0;
+        return true;
+    }
+
+    static bool read_cpu_totals(unsigned long long& idle, unsigned long long& total) {
+        std::ifstream in("/proc/stat");
+        if (!in.good()) return false;
+        std::string cpu;
+        in >> cpu;
+        if (cpu != "cpu") return false;
+        unsigned long long user = 0, nice = 0, system = 0, iowait = 0, irq = 0, softirq = 0, steal = 0, guest = 0, guest_nice = 0;
+        if (!(in >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal >> guest >> guest_nice)) return false;
+        idle += iowait;
+        total = user + nice + system + idle + irq + softirq + steal + guest + guest_nice;
+        return true;
+    }
+
+    static double cpu_usage_percent() {
+        unsigned long long idle1 = 0, total1 = 0;
+        if (!read_cpu_totals(idle1, total1)) return -1.0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        unsigned long long idle2 = 0, total2 = 0;
+        if (!read_cpu_totals(idle2, total2)) return -1.0;
+        const unsigned long long total_delta = total2 - total1;
+        const unsigned long long idle_delta = idle2 - idle1;
+        if (total_delta == 0) return -1.0;
+        const double usage = 100.0 * (1.0 - static_cast<double>(idle_delta) / static_cast<double>(total_delta));
+        return std::max(0.0, std::min(100.0, usage));
+    }
+
+    static std::string du_sh_nix_output() {
+        const std::string du = find_program("du");
+        const std::vector<std::string> cmd = {du.empty() ? "du" : du, "-sh", "/nix"};
+        const CommandResult result = run_command_capture(cmd);
+        const std::string output = trim(result.output);
+        // du kan met waarschuwingen eindigen (exitcode != 0) maar toch een bruikbare totaalregel geven.
+        return output.empty() ? std::string{} : output;
+    }
+
+    static std::string du_size_value(const std::string& output) {
+        std::string line = output;
+        const auto newline = line.find('\n');
+        if (newline != std::string::npos) line = line.substr(0, newline);
+        const auto space = std::find_if(line.begin(), line.end(), [](unsigned char c) { return std::isspace(c); });
+        return trim(std::string(line.begin(), space));
+    }
+
+    static double human_size_to_bytes(const std::string& value) {
+        std::istringstream ss(trim(value));
+        double number = 0.0;
+        char unit = 0;
+        if (!(ss >> number)) return 0.0;
+        if (!(ss >> unit)) unit = 'B';
+        unit = static_cast<char>(std::toupper(static_cast<unsigned char>(unit)));
+        double multiplier = 1.0;
+        if (unit == 'K') multiplier = 1024.0;
+        else if (unit == 'M') multiplier = 1024.0 * 1024.0;
+        else if (unit == 'G') multiplier = 1024.0 * 1024.0 * 1024.0;
+        else if (unit == 'T') multiplier = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+        else if (unit == 'P') multiplier = 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0;
+        return std::max(0.0, number * multiplier);
+    }
+
+    static double clamp_fraction(double value) {
+        return std::max(0.0, std::min(1.0, value));
+    }
+
+    void schedule_statistics_refresh() {
+        if (stats_refresh_scheduled_) return;
+        stats_refresh_scheduled_ = true;
+        stats_loaded_ = false;
+
+        const std::string measuring = tr("Bezig met meten...", "Measuring...");
+        if (stats_nix_space_label_) stats_nix_space_label_->set_text(measuring);
+        if (stats_generation_count_label_) stats_generation_count_label_->set_text("...");
+        if (stats_memory_label_) stats_memory_label_->set_text(measuring);
+        if (stats_cpu_label_) stats_cpu_label_->set_text(measuring);
+        if (stats_disk_label_) stats_disk_label_->set_text(measuring);
+        if (stats_updated_label_) stats_updated_label_->set_text("...");
+        if (stats_nix_chart_) stats_nix_chart_->set_fraction(0.0);
+        if (stats_generation_chart_) stats_generation_chart_->set_count(0);
+        if (stats_memory_chart_) stats_memory_chart_->set_fraction(0.0);
+        if (stats_cpu_chart_) stats_cpu_chart_->set_fraction(0.0);
+        if (stats_disk_chart_) stats_disk_chart_->set_fraction(0.0);
+
+        // Laat de "bezig"-tekst eerst tekenen voordat du -sh /nix (en de CPU-meting) draait.
+        stats_refresh_conn_.disconnect();
+        stats_refresh_conn_ = Glib::signal_idle().connect([this]() {
+            stats_refresh_scheduled_ = false;
+            refresh_statistics();
+            return false;
+        });
+    }
+
+    void refresh_statistics() {
+        std::string gen_error;
+        const auto generations = load_generations(gen_error);
+        const size_t generation_count = generations.size();
+        stats_generation_count_label_->set_text(std::to_string(generation_count));
+        if (stats_generation_chart_) stats_generation_chart_->set_count(static_cast<int>(std::min<size_t>(generation_count, INT_MAX)));
+
+        const std::string nix_size = du_size_value(du_sh_nix_output());
+        if (nix_size.empty()) {
+            stats_nix_space_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
+            if (stats_nix_chart_) stats_nix_chart_->set_fraction(0.0);
+        } else {
+            std::ostringstream os;
+            os << nix_size << " (" << tr("Generaties", "Generations") << " " << generation_count << ")";
+            stats_nix_space_label_->set_text(os.str());
+
+            double nix_total = 0.0, unused = 0.0;
+            if (read_statvfs_total_used("/nix", nix_total, unused) && nix_total > 0.0) {
+                const double used_bytes = human_size_to_bytes(nix_size);
+                if (stats_nix_chart_) stats_nix_chart_->set_fraction(clamp_fraction(used_bytes / nix_total));
+            } else if (stats_nix_chart_) {
+                stats_nix_chart_->set_fraction(0.0);
+            }
+        }
+
+        unsigned long long used_kib = 0, total_kib = 0;
+        if (read_memory_usage_kib(used_kib, total_kib)) {
+            std::ostringstream os;
+            os << human_bytes(static_cast<double>(used_kib) * 1024.0)
+               << tr(" van ", " of ") << human_bytes(static_cast<double>(total_kib) * 1024.0);
+            stats_memory_label_->set_text(os.str());
+            if (stats_memory_chart_) {
+                stats_memory_chart_->set_fraction(total_kib ? clamp_fraction(static_cast<double>(used_kib) / static_cast<double>(total_kib)) : 0.0);
+            }
+        } else {
+            stats_memory_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
+            if (stats_memory_chart_) stats_memory_chart_->set_fraction(0.0);
+        }
+
+        const double cpu = cpu_usage_percent();
+        if (cpu >= 0.0) {
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(1) << cpu << " %";
+            stats_cpu_label_->set_text(os.str());
+            if (stats_cpu_chart_) stats_cpu_chart_->set_fraction(clamp_fraction(cpu / 100.0));
+        } else {
+            stats_cpu_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
+            if (stats_cpu_chart_) stats_cpu_chart_->set_fraction(0.0);
+        }
+
+        double disk_total = 0.0, disk_used = 0.0;
+        if (read_statvfs_total_used("/", disk_total, disk_used)) {
+            std::ostringstream os;
+            os << tr("totaal ", "total ") << human_bytes(disk_total)
+               << tr(", in gebruik ", ", used ") << human_bytes(disk_used);
+            stats_disk_label_->set_text(os.str());
+            if (stats_disk_chart_) stats_disk_chart_->set_fraction(disk_total > 0.0 ? clamp_fraction(disk_used / disk_total) : 0.0);
+        } else {
+            stats_disk_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
+            if (stats_disk_chart_) stats_disk_chart_->set_fraction(0.0);
+        }
+
+        const auto now_dt = Glib::DateTime::create_now_local();
+        const Glib::ustring date_text = now_dt.format("%d-%m-%Y");
+        const Glib::ustring time_text = now_dt.format("%H:%M:%S");
+        stats_updated_label_->set_text(Glib::ustring(date_text) + " (" + time_text + ")");
+        if (stats_updated_chart_) stats_updated_chart_->set_time_text(time_text);
+        stats_loaded_ = true;
+    }
+
     void refresh_generations() {
         set_status(tr("Generaties laden...", "Loading generations..."));
         current_version_label_.set_text(get_nixos_version());
@@ -2220,6 +4170,201 @@ private:
     }
 
     void update_command_preview() { update_rebuild_command_preview(); }
+
+    static std::string to_lower_copy(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    }
+
+    static std::string normalize_firewall_proto(std::string proto) {
+        proto = to_lower_copy(trim(proto));
+        if (proto != "tcp" && proto != "udp" && proto != "icmp") return "";
+        return proto;
+    }
+
+    static std::string normalize_firewall_port(std::string port) {
+        port = trim(port);
+        if (port.empty()) return "";
+        for (char c : port) if (c < '0' || c > '9') return "";
+        try {
+            int p = std::stoi(port);
+            if (p < 1 || p > 65535) return "";
+            return std::to_string(p);
+        } catch (...) {
+            return "";
+        }
+    }
+
+    static std::string normalize_firewall_ip(std::string ip) {
+        ip = trim(ip);
+        if (ip.empty()) return "";
+        // Basic permissive validation (IPv4/IPv6/CIDR/hostname-ish token without spaces).
+        for (unsigned char c : ip) {
+            const bool ok = std::isalnum(c) || c=='.' || c==':' || c=='/' || c=='-' || c=='_';
+            if (!ok) return "";
+        }
+        return ip;
+    }
+
+    static std::string normalize_firewall_ctstate(std::string s) {
+        s = trim(s);
+        if (s.empty()) return "";
+        // Allow comma/space/semicolon separated states; normalize to comma-separated uppercase tokens.
+        for (char& c : s) {
+            if (c == ';' || c == '|' || c == '+') c = ',';
+            if (std::isspace(static_cast<unsigned char>(c))) c = ',';
+        }
+        std::vector<std::string> parts;
+        std::string cur;
+        std::stringstream ss(s);
+        while (std::getline(ss, cur, ',')) {
+            cur = trim(cur);
+            if (cur.empty()) continue;
+            for (char& c : cur) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            bool ok = !cur.empty();
+            for (unsigned char c : cur) {
+                if (!(std::isupper(c) || std::isdigit(c) || c == '_' || c == '-')) { ok = false; break; }
+            }
+            if (!ok) return "";
+            if (std::find(parts.begin(), parts.end(), cur) == parts.end()) parts.push_back(cur);
+        }
+        // Deterministic order so persisted rules and removal always match.
+        std::sort(parts.begin(), parts.end());
+        std::string out;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i) out += ",";
+            out += parts[i];
+        }
+        return out;
+    }
+
+    static std::string serialize_firewall_ctstate(const std::string& ctstate) {
+        // Store with '+' separator because ',' is used as top-level rule separator in config.
+        std::string s = ctstate;
+        for (char& c : s) if (c == ',') c = '+';
+        return s;
+    }
+
+    static std::string deserialize_firewall_ctstate(std::string s) {
+        for (char& c : s) if (c == '+' || c == ';') c = ',';
+        return normalize_firewall_ctstate(s);
+    }
+
+    static bool same_firewall_rule(const FirewallUserRule& a, const FirewallUserRule& b) {
+        return a.proto == b.proto && a.port == b.port && a.ip == b.ip &&
+               a.dst_ip == b.dst_ip && a.stateful == b.stateful && a.ctstate == b.ctstate &&
+               a.icmp_type == b.icmp_type;
+    }
+
+    void add_firewall_user_rule(const std::string& proto_in, const std::string& port_in,
+                                const std::string& ip_in = "", bool stateful = false,
+                                const std::string& ctstate_in = "",
+                                const std::string& dst_ip_in = "",
+                                const std::string& icmp_type_in = "") {
+        FirewallUserRule rule;
+        rule.proto = normalize_firewall_proto(proto_in);
+        rule.port = normalize_firewall_port(port_in);
+        rule.ip = normalize_firewall_ip(ip_in);
+        rule.dst_ip = normalize_firewall_ip(dst_ip_in);
+        rule.stateful = stateful;
+        rule.ctstate = rule.stateful ? normalize_firewall_ctstate(ctstate_in) : "";
+        rule.icmp_type = rule.proto == "icmp" ? normalize_firewall_icmp_type(icmp_type_in) : "";
+        if (rule.proto == "icmp") rule.port.clear();
+        if (rule.proto.empty()) return;
+        if (firewall_proto_uses_port(rule.proto) && rule.port.empty()) return;
+        for (const auto& r : firewall_user_rules_) {
+            if (same_firewall_rule(r, rule)) return;
+        }
+        firewall_user_rules_.push_back(rule);
+        std::sort(firewall_user_rules_.begin(), firewall_user_rules_.end(),
+                  [](const auto& a, const auto& b) {
+                      if (a.proto != b.proto) return a.proto < b.proto;
+                      const int pa = a.port.empty() ? 0 : std::stoi(a.port);
+                      const int pb = b.port.empty() ? 0 : std::stoi(b.port);
+                      if (pa != pb) return pa < pb;
+                      if (a.ip != b.ip) return a.ip < b.ip;
+                      if (a.dst_ip != b.dst_ip) return a.dst_ip < b.dst_ip;
+                      if (a.icmp_type != b.icmp_type) return a.icmp_type < b.icmp_type;
+                      if (a.stateful != b.stateful) return (a.stateful ? 1 : 0) < (b.stateful ? 1 : 0);
+                      return a.ctstate < b.ctstate;
+                  });
+    }
+
+    void remove_firewall_user_rule(const FirewallUserRule& rule_in) {
+        firewall_user_rules_.erase(
+            std::remove_if(firewall_user_rules_.begin(), firewall_user_rules_.end(),
+                           [&](const auto& r) { return same_firewall_rule(r, rule_in); }),
+            firewall_user_rules_.end());
+    }
+
+
+    std::string serialize_firewall_user_rules() const {
+        std::string out;
+        for (size_t i = 0; i < firewall_user_rules_.size(); ++i) {
+            if (i) out += ",";
+            const auto& r = firewall_user_rules_[i];
+            // proto|port|ip|stateful|ctstate|dst_ip|icmp_type
+            // (ctstate uses '+' internally in serialized form; newer fields are
+            // appended so older configs still load correctly.)
+            out += r.proto + "|" + r.port + "|" + r.ip + "|" + (r.stateful ? "1" : "0") + "|" +
+                   serialize_firewall_ctstate(r.ctstate) + "|" + r.dst_ip + "|" + r.icmp_type;
+        }
+        return out;
+    }
+
+    void load_firewall_user_rules_from_string(const std::string& value) {
+        firewall_user_rules_.clear();
+        std::string token;
+        std::stringstream ss(value);
+        while (std::getline(ss, token, ',')) {
+            token = trim(token);
+            if (token.empty()) continue;
+
+            // Current format: proto|port|ip|stateful|ctstate|dst_ip|icmp_type
+            if (token.find('|') != std::string::npos) {
+                std::vector<std::string> parts;
+                std::string cur;
+                std::stringstream ts(token);
+                while (std::getline(ts, cur, '|')) parts.push_back(cur);
+                if (parts.size() >= 7) {
+                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
+                    add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, deserialize_firewall_ctstate(parts[4]), parts[5], parts[6]);
+                } else if (parts.size() == 6) {
+                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
+                    add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, deserialize_firewall_ctstate(parts[4]), parts[5]);
+                } else if (parts.size() == 5) {
+                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
+                    add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, deserialize_firewall_ctstate(parts[4]));
+                } else if (parts.size() == 4) {
+                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
+                    add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, "");
+                } else if (parts.size() == 3) {
+                    add_firewall_user_rule(parts[0], parts[1], parts[2], false, "");
+                } else if (parts.size() == 2) {
+                    add_firewall_user_rule(parts[0], parts[1], "", false, "");
+                }
+                continue;
+            }
+
+            // Backward compat: proto/port
+            {
+                std::vector<std::string> parts;
+                std::string cur;
+                std::stringstream ts(token);
+                while (std::getline(ts, cur, '/')) parts.push_back(cur);
+                if (parts.size() == 2) {
+                    add_firewall_user_rule(parts[0], parts[1], "", false, "");
+                    continue;
+                }
+            }
+
+            // Very old fallback: "tcp 80"
+            auto space = token.find(' ');
+            if (space != std::string::npos) {
+                add_firewall_user_rule(token.substr(0, space), token.substr(space + 1), "", false, "");
+            }
+        }
+    }
 
     bool get_selected_generation(int& generation, std::string& error) {
         auto selection = gen_tree_.get_selection();
@@ -2357,6 +4502,7 @@ private:
         // Toon uitvoer in het Rebuild-tabblad (zelfde uitvoerpaneel voor systeemacties).
         main_notebook_.set_current_page(0);
         system_notebook_.set_current_page(1);
+        prompt_reboot_after_boot_ = (action == "boot");
         start_command(full_cmd, tr("Generatie ", "Generation ") + std::to_string(generation) + " (" + action + ")", ActiveTask::Rebuild, true, needs_pw, sudo_password);
     }
 
@@ -2430,6 +4576,7 @@ private:
         main_notebook_.set_current_page(0);
         system_notebook_.set_current_page(1);
         prompt_cleanup_after_build_reset_ = true;
+        prompt_reboot_after_boot_ = false;
         start_command(full_cmd, tr("NixOS build-teller resetten", "Reset NixOS build counter"), ActiveTask::Rebuild, true, needs_pw, sudo_password);
     }
 
@@ -2476,6 +4623,7 @@ private:
             return;
         }
 
+        prompt_reboot_after_boot_ = (action == "boot");
         start_command(full_cmd, tr("Rebuild (", "Rebuild (") + action + ")", ActiveTask::Rebuild, true, needs_pw, sudo_password);
     }
 
@@ -2659,18 +4807,74 @@ private:
         const std::string task = current_task_name_.empty() ? tr("Taak", "Task") : current_task_name_;
         const bool should_refresh = refresh_generations_after_task_;
         const bool was_build_reset = prompt_cleanup_after_build_reset_;
+        const bool was_boot_action = prompt_reboot_after_boot_;
 
         const ActiveTask finished_task = active_task_;
         if (exit_code == 0) {
+            if (finished_task == ActiveTask::Firewall) {
+                if (pending_firewall_action_ == "open") {
+                    add_firewall_user_rule(pending_firewall_proto_, pending_firewall_port_, pending_firewall_ip_, pending_firewall_stateful_, pending_firewall_ctstate_, pending_firewall_dst_ip_, pending_firewall_icmp_type_);
+                    save_app_config();
+                } else if (pending_firewall_action_ == "reset") {
+                    firewall_user_rules_.clear();
+                    save_app_config();
+                }
+            }
+
             append_output("\n\n✓ " + task + tr(" succesvol afgerond.\n", " completed successfully.\n"));
             set_status(task + tr(" succesvol afgerond.", " completed successfully."));
             current_task_name_.clear();
             refresh_generations_after_task_ = false;
             prompt_cleanup_after_build_reset_ = false;
+            prompt_reboot_after_boot_ = false;
+            pending_firewall_action_.clear();
+            pending_firewall_proto_.clear();
+            pending_firewall_port_.clear();
+            pending_firewall_ip_.clear();
+            pending_firewall_dst_ip_.clear();
+            pending_firewall_stateful_ = false;
+            pending_firewall_ctstate_.clear();
+            pending_firewall_icmp_type_.clear();
             active_task_ = ActiveTask::None;
             if (should_refresh) refresh_generations();
             if (finished_task == ActiveTask::Channels) refresh_channels();
-            show_info(tr("Voltooid", "Completed"), task + tr(" is succesvol afgerond.", " completed successfully."));
+
+            // Na een succesvolle 'boot' (rebuild of generatie-activatie) moet opnieuw opstarten gebeuren.
+            if (was_boot_action && finished_task == ActiveTask::Rebuild) {
+                Gtk::MessageDialog reboot_dialog(*this, tr("Opnieuw opstarten?", "Reboot now?"), false, Gtk::MESSAGE_QUESTION, Gtk::BUTTONS_NONE, true);
+                reboot_dialog.set_secondary_text(tr(
+                    "De 'boot'-actie is voltooid. Start het systeem opnieuw op om de wijzigingen door te voeren.\n\nWil je het systeem nu opnieuw opstarten?",
+                    "The 'boot' action has completed. Reboot the system to apply the changes.\n\nDo you want to reboot the system now?"));
+                reboot_dialog.add_button(tr("Nee", "No"), Gtk::RESPONSE_NO);
+                reboot_dialog.add_button(tr("Ja", "Yes"), Gtk::RESPONSE_YES);
+                reboot_dialog.set_default_response(Gtk::RESPONSE_YES);
+                const bool do_reboot = (reboot_dialog.run() == Gtk::RESPONSE_YES);
+                if (do_reboot) {
+                    std::string sudo_password;
+                    bool needs_pw = sudo_needs_password();
+                    if (needs_pw) {
+                        if (!prompt_sudo_password(sudo_password)) {
+                            show_info(tr("Herstart uitgesteld", "Reboot postponed"),
+                                      tr("Herstart is geannuleerd. Start het systeem later opnieuw op om de wijzigingen door te voeren.",
+                                         "Reboot was cancelled. Reboot later to apply the changes."));
+                            set_status(tr("Herstart uitgesteld. Start het systeem later opnieuw op om de wijzigingen door te voeren.", "Reboot postponed. Reboot later to apply the changes."));
+                            return;
+                        }
+                    }
+                    std::vector<std::string> base = {"/run/current-system/sw/bin/systemctl", "reboot"};
+                    const std::string systemctl = find_program("systemctl");
+                    if (!systemctl.empty()) base = {systemctl, "reboot"};
+                    auto cmd = wrap_with_sudo(base, needs_pw, !needs_pw);
+                    start_command(cmd, tr("Systeem opnieuw opstarten", "Reboot system"), ActiveTask::Rebuild, false, needs_pw, sudo_password);
+                    return;
+                }
+                show_info(tr("Voltooid", "Completed"),
+                          task + tr(" is succesvol afgerond.\n\nStart het systeem later opnieuw op om de wijzigingen door te voeren.",
+                                    " completed successfully.\n\nReboot later to apply the changes."));
+                set_status(tr("Herstart uitgesteld. Start het systeem later opnieuw op om de wijzigingen door te voeren.", "Reboot postponed. Reboot later to apply the changes."));
+            } else {
+                show_info(tr("Voltooid", "Completed"), task + tr(" is succesvol afgerond.", " completed successfully."));
+            }
 
             // Na een succesvolle build-teller reset vragen of de gebruiker direct wil opruimen.
             if (was_build_reset && finished_task == ActiveTask::Rebuild) {
@@ -2700,6 +4904,15 @@ private:
             current_task_name_.clear();
             refresh_generations_after_task_ = false;
             prompt_cleanup_after_build_reset_ = false;
+            prompt_reboot_after_boot_ = false;
+            pending_firewall_action_.clear();
+            pending_firewall_proto_.clear();
+            pending_firewall_port_.clear();
+            pending_firewall_ip_.clear();
+            pending_firewall_dst_ip_.clear();
+            pending_firewall_stateful_ = false;
+            pending_firewall_ctstate_.clear();
+            pending_firewall_icmp_type_.clear();
             active_task_ = ActiveTask::None;
             show_error(tr("Mislukt", "Failed"),
                        task + tr(" is mislukt met exit code ", " failed with exit code ") + std::to_string(exit_code) + tr(".\nBekijk de uitvoer voor details.", ".\nSee the output for details."));
@@ -2840,7 +5053,7 @@ private:
         rebuild_button_.set_sensitive(!running);
         build_reset_button_.set_sensitive(!running);
         cancel_button_.set_sensitive(running);
-        action_switch_.set_sensitive(!running);
+        action_switch_.set_sensitive(!running && !opt_upgrade_.get_active());
         action_boot_.set_sensitive(!running);
         opt_upgrade_.set_sensitive(!running);
         opt_show_trace_.set_sensitive(!running);
@@ -2868,6 +5081,21 @@ private:
         channel_name_entry_.set_sensitive(!running);
         channel_url_entry_.set_sensitive(!running);
         channel_use_sudo_.set_sensitive(!running);
+
+        firewall_open_button_.set_sensitive(!running);
+        firewall_reset_button_.set_sensitive(!running);
+        firewall_help_button_.set_sensitive(!running);
+        firewall_show_button_.set_sensitive(!running);
+        firewall_apply_saved_button_.set_sensitive(!running);
+        firewall_cancel_button_.set_sensitive(running);
+        firewall_protocol_combo_.set_sensitive(!running);
+        firewall_port_entry_.set_sensitive(!running);
+        firewall_ip_entry_.set_sensitive(!running);
+        firewall_dst_ip_entry_.set_sensitive(!running);
+        firewall_stateful_.set_sensitive(!running);
+        firewall_use_sudo_.set_sensitive(!running);
+        update_firewall_protocol_controls();
+        update_firewall_ctstate_controls();
     }
 };
 
