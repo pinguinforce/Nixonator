@@ -31,7 +31,7 @@ This should make NixOS download the build environment and build the Nixonater ex
 Nixonator will automaticaly start after the build has completed.
 
 This will also create a ~/.nix-defexpr directory in your home director you can close
-it up with chmod 0700 if you like but is a NixOS thing that needs to be there.
+it up with chmod 0700 if you like but it is a NixOS thing that needs to be there.
 
 Copy the executable ./nixonator/build/nixonator to a directory on your system for
 example ~/.local/bin/ run it from there or add it to your start menu.
