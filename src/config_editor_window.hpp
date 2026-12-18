@@ -6,13 +6,17 @@
 
 #include <gtkmm.h>
 
-#include <fstream>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
-
-#include <functional>
+#include <vector>
 
 class ConfigEditorWindow : public Gtk::Window {
 public:
@@ -283,19 +287,41 @@ private:
         if (!editable_) return;
         const std::string content = buffer_->get_text();
 
-        // Write temp file first
-        std::string tmp_path = "/tmp/nixonator-config-" + std::to_string(::getpid()) + ".nix";
+        // Schrijf atomair naar een exclusief tijdelijk bestand (geen symlink-race).
+        std::string tmp_path;
+        int fd = -1;
         {
-            std::ofstream out(tmp_path, std::ios::out | std::ios::binary | std::ios::trunc);
-            if (!out) {
+            const std::string tmpl = "/tmp/nixonator-config-XXXXXX";
+            std::vector<char> pathbuf(tmpl.begin(), tmpl.end());
+            pathbuf.push_back('\0');
+            fd = ::mkstemp(pathbuf.data());
+            if (fd < 0) {
                 Gtk::MessageDialog dialog(*this, tr("Opslaan mislukt", "Save failed"), false, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_OK, true);
-                dialog.set_secondary_text(tr("Kon tijdelijk bestand niet schrijven: ", "Could not write temporary file: ") + tmp_path);
+                dialog.set_secondary_text(tr("Kon tijdelijk bestand niet aanmaken: ", "Could not create temporary file: ") + Glib::ustring(std::strerror(errno)));
                 dialog.run();
                 return;
             }
-            out << content;
-            out.flush();
-            if (!out.good()) {
+            tmp_path = pathbuf.data();
+            (void)::fchmod(fd, 0600);
+
+            const char* data = content.data();
+            size_t remaining = content.size();
+            bool write_ok = true;
+            while (remaining > 0) {
+                const ssize_t written = ::write(fd, data, remaining);
+                if (written < 0) {
+                    if (errno == EINTR) continue;
+                    write_ok = false;
+                    break;
+                }
+                data += static_cast<size_t>(written);
+                remaining -= static_cast<size_t>(written);
+            }
+            if (write_ok && ::fsync(fd) != 0) write_ok = false;
+            if (::close(fd) != 0) write_ok = false;
+            fd = -1;
+            if (!write_ok) {
+                ::unlink(tmp_path.c_str());
                 Gtk::MessageDialog dialog(*this, tr("Opslaan mislukt", "Save failed"), false, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_OK, true);
                 dialog.set_secondary_text(tr("Kon tijdelijk bestand niet volledig schrijven.", "Could not fully write temporary file."));
                 dialog.run();
@@ -307,6 +333,8 @@ private:
         bool needs_pw = sudo_password_needed();
         if (needs_pw) {
             if (!prompt_password_dialog(*this, password, tr("Sudo-wachtwoord voor opslaan", "Sudo password to save"))) {
+                ::unlink(tmp_path.c_str());
+                secure_clear_string(password);
                 return;
             }
         }
@@ -320,6 +348,7 @@ private:
         }
         auto cmd = wrap_sudo_cmd(base, needs_pw, !needs_pw);
         auto result = run_command_with_optional_sudo_password(cmd, needs_pw ? password : "");
+        secure_clear_string(password);
 
         ::unlink(tmp_path.c_str());
 

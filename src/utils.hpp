@@ -5,6 +5,9 @@
 #include <string>
 #include <vector>
 
+// Zero's a string's buffer before clearing it (best effort).
+void secure_clear_string(std::string& s);
+
 struct CommandResult {
     int exit_code = -1;
     std::string output;

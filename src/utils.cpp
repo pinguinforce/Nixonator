@@ -7,14 +7,33 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <poll.h>
 #include <sstream>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <vector>
+
+void secure_clear_string(std::string& s) {
+    if (s.empty()) return;
+    volatile char* p = &s[0];
+    for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+    s.clear();
+}
 
 namespace {
 
-std::string trim_impl(const std::string& s) {
+std::vector<char*> make_argv(const std::vector<std::string>& cmd) {
+    std::vector<char*> argv;
+    argv.reserve(cmd.size() + 1);
+    for (const auto& s : cmd) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+    return argv;
+}
+
+} // namespace
+
+std::string trim(const std::string& s) {
     size_t start = 0;
     while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
         ++start;
@@ -25,10 +44,6 @@ std::string trim_impl(const std::string& s) {
     }
     return s.substr(start, end - start);
 }
-
-} // namespace
-
-std::string trim(const std::string& s) { return trim_impl(s); }
 
 std::vector<std::string> split_ws(const std::string& s) {
     std::istringstream iss(s);
@@ -105,10 +120,7 @@ CommandResult run_command_capture(const std::vector<std::string>& cmd) {
         return result;
     }
 
-    std::vector<char*> argv;
-    argv.reserve(cmd.size() + 1);
-    for (const auto& s : cmd) argv.push_back(const_cast<char*>(s.c_str()));
-    argv.push_back(nullptr);
+    std::vector<char*> argv = make_argv(cmd);
 
     gchar* std_out = nullptr;
     gchar* std_err = nullptr;
@@ -148,10 +160,7 @@ CommandResult run_command_capture_with_stdin(const std::vector<std::string>& cmd
         return result;
     }
 
-    std::vector<char*> argv;
-    argv.reserve(cmd.size() + 1);
-    for (const auto& s : cmd) argv.push_back(const_cast<char*>(s.c_str()));
-    argv.push_back(nullptr);
+    std::vector<char*> argv = make_argv(cmd);
 
     GError* error = nullptr;
     GPid pid = 0;
@@ -168,6 +177,9 @@ CommandResult run_command_capture_with_stdin(const std::vector<std::string>& cmd
         result.exit_code = 127;
         result.error = error ? error->message : "Kon commando niet starten";
         if (error) g_error_free(error);
+        if (stdin_fd >= 0) ::close(stdin_fd);
+        if (stdout_fd >= 0) ::close(stdout_fd);
+        if (stderr_fd >= 0) ::close(stderr_fd);
         return result;
     }
 
@@ -178,30 +190,55 @@ CommandResult run_command_capture_with_stdin(const std::vector<std::string>& cmd
             ssize_t written = ::write(stdin_fd, data, static_cast<size_t>(remaining));
             if (written < 0) {
                 if (errno == EINTR) continue;
+                // EPIPE (child sloot stdin) is niet fataal; lees output verder.
                 break;
             }
             remaining -= written;
             data += written;
         }
         ::close(stdin_fd);
+        stdin_fd = -1;
     }
 
-    auto read_all_fd = [](int fd) -> std::string {
-        if (fd < 0) return {};
-        std::string out;
-        char buf[4096];
-        while (true) {
-            ssize_t n = ::read(fd, buf, sizeof(buf));
-            if (n > 0) out.append(buf, buf + n);
-            else if (n < 0 && errno == EINTR) continue;
-            else break;
-        }
-        ::close(fd);
-        return out;
-    };
+    // Lees stdout en stderr tegelijk om pipe-deadlocks te voorkomen.
+    struct pollfd fds[2];
+    int nfds = 0;
+    int out_index = -1;
+    int err_index = -1;
+    if (stdout_fd >= 0) { out_index = nfds; fds[nfds].fd = stdout_fd; fds[nfds].events = POLLIN; fds[nfds].revents = 0; ++nfds; }
+    if (stderr_fd >= 0) { err_index = nfds; fds[nfds].fd = stderr_fd; fds[nfds].events = POLLIN; fds[nfds].revents = 0; ++nfds; }
 
-    result.output = read_all_fd(stdout_fd);
-    result.error = read_all_fd(stderr_fd);
+    auto close_fd = [](int& fd) { if (fd >= 0) { ::close(fd); fd = -1; } };
+    while (nfds > 0) {
+        const int pr = ::poll(fds, static_cast<nfds_t>(nfds), -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < nfds; ++i) {
+            if (fds[i].revents == 0) continue;
+            char buf[4096];
+            const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (i == out_index) result.output.append(buf, static_cast<size_t>(n));
+                else result.error.append(buf, static_cast<size_t>(n));
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            // EOF of leesfout: fd sluiten en uit poll-set verwijderen.
+            if (fds[i].fd == stdout_fd) close_fd(stdout_fd);
+            else if (fds[i].fd == stderr_fd) close_fd(stderr_fd);
+            for (int j = i; j + 1 < nfds; ++j) fds[j] = fds[j + 1];
+            if (out_index == i) out_index = -1;
+            else if (out_index > i) --out_index;
+            if (err_index == i) err_index = -1;
+            else if (err_index > i) --err_index;
+            --nfds;
+            --i;
+        }
+    }
+    close_fd(stdout_fd);
+    close_fd(stderr_fd);
 
     int status = 0;
     if (::waitpid(pid, &status, 0) < 0) {
@@ -224,7 +261,9 @@ CommandResult run_command_with_optional_sudo_password(const std::vector<std::str
     if (sudo_password.empty()) return run_command_capture(cmd);
     std::string pw = sudo_password;
     if (pw.empty() || pw.back() != '\n') pw += "\n";
-    return run_command_capture_with_stdin(cmd, pw);
+    CommandResult res = run_command_capture_with_stdin(cmd, pw);
+    secure_clear_string(pw);
+    return res;
 }
 
 std::string get_sudo_program() {
@@ -286,8 +325,13 @@ bool prompt_password_dialog(Gtk::Window& parent, std::string& password, const st
 
     dialog.show_all_children();
     const int response = dialog.run();
-    if (response != Gtk::RESPONSE_OK) return false;
+    if (response != Gtk::RESPONSE_OK) {
+        password.clear();
+        entry.set_text("");
+        return false;
+    }
     password = static_cast<std::string>(entry.get_text());
+    entry.set_text("");
     return true;
 }
 

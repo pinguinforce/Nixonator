@@ -7,8 +7,9 @@ struct Generation {
     int number = 0;
     std::string date;
     std::string time;
+    std::string current_version; // NixOS-versie + hash uit nixos-rebuild list-generations
+    std::string kernel;
     bool current = false;
-    std::string raw;
 };
 
 std::vector<Generation> load_generations(std::string& error_out);

@@ -2,7 +2,7 @@
 
 pkgs.stdenv.mkDerivation {
   pname = "nixonator";
-  version = "0.1.0";
+  version = "0.5";
   src = ./.;
 
   nativeBuildInputs = [ pkgs.pkg-config ];

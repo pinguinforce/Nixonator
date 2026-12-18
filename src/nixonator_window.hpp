@@ -11,18 +11,19 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
-#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <fstream>
 #include <iomanip>
 #include <memory>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <sys/stat.h>
 
 #include <chrono>
 #include <climits>
@@ -31,6 +32,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <thread>
+#include <atomic>
+#include <mutex>
 #include <unistd.h>
 
 class NixonatorWindow : public Gtk::ApplicationWindow {
@@ -55,11 +58,13 @@ public:
         update_rebuild_command_preview();
         update_cleanup_command_preview();
         apply_theme_mode();
+        stats_dispatcher_.connect(sigc::mem_fun(*this, &NixonatorWindow::apply_statistics_snapshot));
         refresh_generations();
     }
 
     ~NixonatorWindow() override {
-        stats_refresh_conn_.disconnect();
+        stats_shutting_down_.store(true);
+        if (stats_thread_.joinable()) stats_thread_.join();
         // Bewaar actuele venstergrootte bij afsluiten (zonder foutmeldingen).
         int w = 0, h = 0;
         get_size(w, h);
@@ -77,14 +82,16 @@ private:
         GenerationsColumns() {
             add(number);
             add(date);
-            add(time);
+            add(current_version);
+            add(kernel);
             add(status);
             add(weight);
         }
         Gtk::TreeModelColumn<int> number;
-        Gtk::TreeModelColumn<Glib::ustring> date;
-        Gtk::TreeModelColumn<Glib::ustring> time;
-        Gtk::TreeModelColumn<Glib::ustring> status;
+        Gtk::TreeModelColumn<Glib::ustring> date;            // Bouwdatum (nix-env)
+        Gtk::TreeModelColumn<Glib::ustring> current_version; // Huidige (versie + hash uit nixos-rebuild)
+        Gtk::TreeModelColumn<Glib::ustring> kernel;          // Kernelversie
+        Gtk::TreeModelColumn<Glib::ustring> status;          // Actief / Opgeslagen
         Gtk::TreeModelColumn<int> weight;
     };
 
@@ -108,6 +115,11 @@ private:
 
         void set_count(int count) {
             count_ = std::max(0, count);
+            queue_draw();
+        }
+
+        void set_show_percent(bool show) {
+            show_percent_ = show;
             queue_draw();
         }
 
@@ -159,6 +171,20 @@ private:
             cr->set_source_rgba(accent_r_, accent_g_, accent_b_, 0.95);
             cr->arc(cx, cy, radius, -kPi / 2.0, -kPi / 2.0 + 2.0 * kPi * fraction_);
             cr->stroke();
+
+            if (show_percent_) {
+                std::ostringstream os;
+                os << std::fixed << std::setprecision(0) << (fraction_ * 100.0) << "%";
+                const std::string text = os.str();
+                cr->set_source_rgba(br, bg, bb, 0.95);
+                cr->select_font_face("Sans", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
+                cr->set_font_size(std::max(10.0, radius * 0.42));
+                Cairo::TextExtents extents;
+                cr->get_text_extents(text, extents);
+                cr->move_to(cx - extents.width / 2.0 - extents.x_bearing,
+                            cy - extents.height / 2.0 - extents.y_bearing);
+                cr->show_text(text);
+            }
             cr->restore();
         }
 
@@ -240,6 +266,7 @@ private:
         Kind kind_;
         double accent_r_, accent_g_, accent_b_;
         double fraction_ = 0.0;
+        bool show_percent_ = false;
         int count_ = 0;
         int hour_ = 0, minute_ = 0, second_ = 0;
     };
@@ -320,8 +347,27 @@ private:
     StatChart* stats_updated_chart_ = nullptr;
     Gtk::Button* stats_refresh_button_ = nullptr;
     bool stats_loaded_ = false;
-    bool stats_refresh_scheduled_ = false;
-    sigc::connection stats_refresh_conn_;
+    Glib::Dispatcher stats_dispatcher_;
+    std::atomic<bool> stats_refresh_running_{false};
+    std::atomic<bool> stats_shutting_down_{false};
+    std::thread stats_thread_;
+    std::mutex stats_mutex_;
+    struct StatisticsSnapshot {
+        bool ok = false;
+        size_t generation_count = 0;
+        std::string nix_size;
+        double nix_fraction = 0.0;
+        bool memory_ok = false;
+        unsigned long long mem_used_kib = 0;
+        unsigned long long mem_total_kib = 0;
+        double cpu_percent = -1.0;
+        bool disk_ok = false;
+        double disk_total = 0.0;
+        double disk_used = 0.0;
+        std::string updated_date;
+        std::string updated_time;
+    };
+    StatisticsSnapshot stats_snapshot_;
 
     // Rebuild tab
     Gtk::RadioButton action_switch_{"switch (nu activeren)"};
@@ -337,12 +383,9 @@ private:
     Gtk::TextView output_view_;
     Glib::RefPtr<Gtk::TextBuffer> output_buffer_;
     Gtk::Label* rebuild_action_title_ = nullptr;
-    Gtk::Label* rebuild_options_title_ = nullptr;
-    Gtk::Label* rebuild_cmd_title_ = nullptr;
-    Gtk::Label* rebuild_output_title_ = nullptr;
-    Gtk::Label* rebuild_note_label_ = nullptr;
-    Gtk::Frame* rebuild_action_frame_ = nullptr;
     Gtk::Frame* rebuild_options_frame_ = nullptr;
+    Gtk::Label* rebuild_cmd_title_ = nullptr;
+    Gtk::Label* rebuild_note_label_ = nullptr;
     Gtk::Frame* rebuild_cmd_frame_ = nullptr;
     Gtk::Label* rebuild_output_label_ = nullptr;
     Gtk::Frame* rebuild_output_frame_ = nullptr;
@@ -362,14 +405,8 @@ private:
     Gtk::TextView cleanup_output_view_;
     Glib::RefPtr<Gtk::TextBuffer> cleanup_output_buffer_;
     Gtk::Label* cleanup_desc_label_ = nullptr;
-    Gtk::Label* cleanup_action_title_ = nullptr;
-    Gtk::Label* cleanup_options_title_ = nullptr;
-    Gtk::Label* cleanup_cmd_title_ = nullptr;
-    Gtk::Label* cleanup_output_title_ = nullptr;
     Gtk::Frame* cleanup_action_frame_ = nullptr;
-    Gtk::Frame* cleanup_options_frame_ = nullptr;
-    Gtk::Frame* cleanup_cmd_frame_ = nullptr;
-    Gtk::Label* cleanup_output_label_ = nullptr;
+    Gtk::Label* cleanup_cmd_title_ = nullptr;
     Gtk::Frame* cleanup_output_frame_ = nullptr;
     Gtk::Button* cleanup_clear_button_ = nullptr;
     Gtk::Label* cleanup_note_label_ = nullptr;
@@ -417,12 +454,9 @@ private:
     Gtk::TextView channels_output_view_;
     Glib::RefPtr<Gtk::TextBuffer> channels_output_buffer_;
     Gtk::Label* channels_desc_label_ = nullptr;
-    Gtk::Label* channels_current_title_ = nullptr;
     Gtk::Label* channels_name_label_ = nullptr;
     Gtk::Label* channels_url_label_ = nullptr;
     Gtk::Label* channels_cmd_title_ = nullptr;
-    Gtk::Label* channels_output_title_ = nullptr;
-    Gtk::Frame* channels_cmd_frame_ = nullptr;
     Gtk::Frame* channels_list_frame_ = nullptr;
     Gtk::Frame* channels_edit_frame_ = nullptr;
     Gtk::Frame* channels_output_frame_ = nullptr;
@@ -516,31 +550,30 @@ private:
 
         root_.pack_start(main_notebook_, Gtk::PACK_EXPAND_WIDGET);
 
-        // Category 1: Generaties bekijken + rebuild + configuratie (tabs)
+        // Category 1: Generaties bekijken + rebuild + opruimen + configuratie (tabs)
         auto* system_box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
         system_notebook_.set_border_width(0);
         system_notebook_.append_page(*build_generations_page(), "Generaties");
         system_notebook_.append_page(*build_rebuild_page(), "Rebuild");
+        system_notebook_.append_page(*build_cleanup_page(), "Opschonen");
         system_notebook_.append_page(*build_config_page(), "Configuratie");
         system_notebook_.append_page(*build_channels_page(), "Kanalen");
         system_notebook_.append_page(*build_firewall_page(), "Firewall");
-        system_notebook_.append_page(*build_statistics_page(), "Statistieken");
-        system_notebook_.signal_switch_page().connect([this](Gtk::Widget*, guint page_num) {
-            if (system_notebook_.get_nth_page(page_num) == system_notebook_.get_nth_page(system_notebook_.get_n_pages() - 1)) {
-                schedule_statistics_refresh();
-            }
-        });
         system_box->pack_start(system_notebook_, Gtk::PACK_EXPAND_WIDGET);
         main_notebook_.append_page(*system_box, "Systeem");
 
-        // Category 2: Cleanup
-        main_notebook_.append_page(*build_cleanup_page(), "Opschonen");
+        // Category 2: Statistieken
+        main_notebook_.append_page(*build_statistics_page(), "Statistieken");
 
         // Category 3: Instellingen
         main_notebook_.append_page(*build_settings_page(), "Instellingen");
 
         // Category 4: Applicatie-info
         main_notebook_.append_page(*build_info_page(), "Info");
+
+        main_notebook_.signal_switch_page().connect([this](Gtk::Widget*, guint page_num) {
+            if (page_num == 1) schedule_statistics_refresh();
+        });
 
         apply_language();
         signal_configure_event().connect(sigc::mem_fun(*this, &NixonatorWindow::on_main_window_configure), false);
@@ -572,21 +605,30 @@ private:
         gen_tree_.set_model(gen_store_);
         gen_tree_.set_headers_visible(true);
 
-        gen_tree_.append_column("Generatie", gen_columns_.number);
-        gen_tree_.append_column("Datum", gen_columns_.date);
-        gen_tree_.append_column("Tijd", gen_columns_.time);
+        gen_tree_.append_column(tr("Generatie", "Generation"), gen_columns_.number);
+        gen_tree_.append_column(tr("Bouwdatum", "Build date"), gen_columns_.date);
 
-        auto* status_col = Gtk::manage(new Gtk::TreeViewColumn("Status"));
+        auto* current_col = Gtk::manage(new Gtk::TreeViewColumn(tr("Huidige", "Current version")));
+        auto* current_renderer = Gtk::manage(new Gtk::CellRendererText());
+        current_col->pack_start(*current_renderer, true);
+        current_col->add_attribute(current_renderer->property_text(), gen_columns_.current_version);
+        current_col->add_attribute(current_renderer->property_weight(), gen_columns_.weight);
+        gen_tree_.append_column(*current_col);
+
+        gen_tree_.append_column(tr("Kernelversie", "Kernel version"), gen_columns_.kernel);
+
+        auto* status_col = Gtk::manage(new Gtk::TreeViewColumn(tr("Status", "Status")));
         auto* status_renderer = Gtk::manage(new Gtk::CellRendererText());
         status_col->pack_start(*status_renderer, true);
         status_col->add_attribute(status_renderer->property_text(), gen_columns_.status);
         status_col->add_attribute(status_renderer->property_weight(), gen_columns_.weight);
         gen_tree_.append_column(*status_col);
 
-        if (auto* c0 = gen_tree_.get_column(0)) { c0->set_min_width(100); c0->set_resizable(true); c0->set_sort_column(gen_columns_.number); }
-        if (auto* c1 = gen_tree_.get_column(1)) { c1->set_min_width(150); c1->set_resizable(true); c1->set_sort_column(gen_columns_.date); }
-        if (auto* c2 = gen_tree_.get_column(2)) { c2->set_min_width(120); c2->set_resizable(true); c2->set_sort_column(gen_columns_.time); }
-        if (auto* c3 = gen_tree_.get_column(3)) { c3->set_min_width(140); c3->set_resizable(true); c3->set_sort_column(gen_columns_.status); }
+        if (auto* c0 = gen_tree_.get_column(0)) { c0->set_min_width(90); c0->set_resizable(true); c0->set_sort_column(gen_columns_.number); }
+        if (auto* c1 = gen_tree_.get_column(1)) { c1->set_min_width(180); c1->set_resizable(true); c1->set_sort_column(gen_columns_.date); }
+        if (auto* c2 = gen_tree_.get_column(2)) { c2->set_min_width(230); c2->set_resizable(true); c2->set_sort_column(gen_columns_.current_version); }
+        if (auto* c3 = gen_tree_.get_column(3)) { c3->set_min_width(120); c3->set_resizable(true); c3->set_sort_column(gen_columns_.kernel); }
+        if (auto* c4 = gen_tree_.get_column(4)) { c4->set_min_width(110); c4->set_resizable(true); c4->set_sort_column(gen_columns_.status); }
 
         auto* scrolled = Gtk::manage(new Gtk::ScrolledWindow());
         scrolled->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
@@ -1133,6 +1175,7 @@ private:
         if (!confirm(tr("Kanaalactie starten?", "Start channel action?"), confirm_msg.str())) return;
 
         start_command(cmd, task_name, ActiveTask::Channels, false, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void on_browse_config() {
@@ -1463,6 +1506,7 @@ R"NIX({
                     }
                     auto cmd = wrap_sudo_cmd({"/bin/sh", "-c", "cat -- " + shell_quote(path)}, true, false);
                     auto r = run_command_with_optional_sudo_password(cmd, pw);
+                    secure_clear_string(pw);
                     if (r.exit_code != 0) {
                         show_error(tr("Kan bestand niet lezen", "Could not read file"), trim(r.error).empty() ? err : trim(r.error));
                         return;
@@ -1653,9 +1697,6 @@ R"NIX({
             std::vector<std::string> base = {tool, "show"};
             bool needs_pw = firewall_use_sudo_.get_active() && !pw.empty();
             auto cmd = firewall_use_sudo_.get_active() ? wrap_sudo_cmd(base, needs_pw, !needs_pw) : base;
-            if (firewall_use_sudo_.get_active() && pw.empty() && sudo_needs_password()) {
-                // should not happen, but keep safe
-            }
             return run_command_with_optional_sudo_password(cmd, pw);
         };
 
@@ -1680,6 +1721,7 @@ R"NIX({
         };
 
         auto result = run_show(needs_pw ? sudo_password : "");
+        secure_clear_string(sudo_password);
         const std::string text = format_result(result);
 
         auto win = std::make_unique<Gtk::Window>();
@@ -1770,7 +1812,7 @@ R"NIX({
         rules_scroll->add(*tree);
         bottom->pack_start(*rules_scroll, Gtk::PACK_EXPAND_WIDGET);
 
-        auto parse_rules = [this, cols, store](const std::string&) {
+        auto parse_rules = [this, cols, store]() {
             store->clear();
             for (const auto& r : firewall_user_rules_) {
                 auto row = *store->append();
@@ -1785,7 +1827,7 @@ R"NIX({
                 row[cols->source] = tr("Opgeslagen in Nixonator-config", "Saved in Nixonator config");
             }
         };
-        parse_rules(text);
+        parse_rules();
 
         auto* btn_box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
         box->pack_start(*btn_box, Gtk::PACK_SHRINK);
@@ -1796,9 +1838,10 @@ R"NIX({
             bool needs_pw_now = firewall_use_sudo_.get_active() && sudo_needs_password();
             if (needs_pw_now && !prompt_sudo_password(pw)) return;
             auto res = run_show(needs_pw_now ? pw : "");
+            secure_clear_string(pw);
             std::string t = format_result(res);
             buffer->set_text(t);
-            parse_rules(t);
+            parse_rules();
         });
         btn_box->pack_start(*refresh_btn, Gtk::PACK_SHRINK);
 
@@ -1853,6 +1896,7 @@ R"NIX({
 
             // Refresh the "show" output pane so the user can see current state.
             auto show_res = run_show(needs_pw ? sudo_password : "");
+            secure_clear_string(sudo_password);
             buffer->set_text(format_result(show_res));
 
             if (result.exit_code != 0) {
@@ -1860,13 +1904,13 @@ R"NIX({
                 if (err.empty()) err = trim(result.output);
                 if (err.empty()) err = tr("Onbekende fout.", "Unknown error.");
                 show_error(tr("Regel verwijderen mislukt", "Failed to remove rule"), err);
-                parse_rules("");
+                parse_rules();
                 return;
             }
 
             remove_firewall_user_rule(rule);
             save_app_config();
-            parse_rules("");
+            parse_rules();
             set_status(tr("Regel verwijderd uit firewall en configuratie.", "Rule removed from firewall and configuration."));
         });
         btn_box->pack_start(*remove_btn, Gtk::PACK_SHRINK);
@@ -2055,6 +2099,42 @@ R"NIX({
         }
     }
 
+    static bool write_private_file(const std::string& path, const std::string& content) {
+        const std::string dir = std::filesystem::path(path).parent_path().string();
+        std::string tmpl = (dir.empty() ? std::string(".") : dir) + "/.nixonator-tmp-XXXXXX";
+        std::vector<char> pathbuf(tmpl.begin(), tmpl.end());
+        pathbuf.push_back('\0');
+        const int fd = ::mkstemp(pathbuf.data());
+        if (fd < 0) return false;
+        const std::string tmp = pathbuf.data();
+        (void)::fchmod(fd, 0600);
+        const char* data = content.data();
+        size_t remaining = content.size();
+        bool ok = true;
+        while (remaining > 0) {
+            const ssize_t written = ::write(fd, data, remaining);
+            if (written < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            data += static_cast<size_t>(written);
+            remaining -= static_cast<size_t>(written);
+        }
+        if (ok && ::fsync(fd) != 0) ok = false;
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        if (::rename(tmp.c_str(), path.c_str()) != 0) {
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        (void)::chmod(path.c_str(), 0600);
+        return true;
+    }
+
     void save_app_config() const {
         const std::string dir = config_dir_path();
         const std::string path = config_file_path();
@@ -2073,10 +2153,7 @@ R"NIX({
         if (width < 640) width = 640;
         if (height < 480) height = 480;
 
-        const std::string tmp = path + ".tmp";
-        std::ofstream out(tmp, std::ios::out | std::ios::trunc);
-        if (!out.good()) return;
-
+        std::ostringstream out;
         out << "# Nixonator configuration\n";
         out << "language=" << app_language_code() << "\n";
         out << "theme=" << current_theme_mode() << "\n";
@@ -2089,33 +2166,8 @@ R"NIX({
         out << "config_window_width=" << ConfigEditorWindow::shared_window_width() << "\n";
         out << "config_window_height=" << ConfigEditorWindow::shared_window_height() << "\n";
         out << "firewall_user_rules=" << serialize_firewall_user_rules() << "\n";
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            std::filesystem::remove(tmp, ec);
-            return;
-        }
-        out.close();
 
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) {
-            // Fallback: Probeer direct schrijven als herbenoemen faalt.
-            std::filesystem::remove(tmp, ec);
-            std::ofstream out2(path, std::ios::out | std::ios::trunc);
-            if (!out2.good()) return;
-            out2 << "# Nixonator configuration\n";
-            out2 << "language=" << app_language_code() << "\n";
-            out2 << "theme=" << current_theme_mode() << "\n";
-            out2 << "config_font_size=" << ConfigEditorWindow::shared_font_size_pt() << "\n";
-            out2 << "config_font_family=" << ConfigEditorWindow::shared_font_family() << "\n";
-            out2 << "ui_font_family=" << ui_font_family_ << "\n";
-            out2 << "ui_font_size=" << ui_font_size_pt_ << "\n";
-            out2 << "window_width=" << width << "\n";
-            out2 << "window_height=" << height << "\n";
-            out2 << "config_window_width=" << ConfigEditorWindow::shared_window_width() << "\n";
-            out2 << "config_window_height=" << ConfigEditorWindow::shared_window_height() << "\n";
-            out2 << "firewall_user_rules=" << serialize_firewall_user_rules() << "\n";
-        }
+        (void)write_private_file(path, out.str());
     }
 
     void ensure_app_config_exists() {
@@ -2176,10 +2228,6 @@ R"NIX({
     void apply_theme_mode() {
         auto settings = Gtk::Settings::get_default();
         if (!settings) return;
-        if (!theme_notify_conn_.connected()) {
-            // Is funky en zou niet moeten gebeuren maar het voorkomt fouten.
-        }
-
         if (theme_notify_conn_.connected()) theme_notify_conn_.block(true);
         if (theme_dark_.get_active()) {
             settings->property_gtk_application_prefer_dark_theme() = true;
@@ -2260,19 +2308,17 @@ R"NIX({
         // Notebook tabs
         if (main_notebook_.get_n_pages() >= 4) {
             main_notebook_.set_tab_label_text(*main_notebook_.get_nth_page(0), tr("Systeem", "System"));
-            main_notebook_.set_tab_label_text(*main_notebook_.get_nth_page(1), tr("Opschonen", "Cleanup"));
+            main_notebook_.set_tab_label_text(*main_notebook_.get_nth_page(1), tr("Statistieken", "Statistics"));
             main_notebook_.set_tab_label_text(*main_notebook_.get_nth_page(2), tr("Instellingen", "Settings"));
             main_notebook_.set_tab_label_text(*main_notebook_.get_nth_page(3), tr("Info", "Info"));
         }
-        if (system_notebook_.get_n_pages() >= 5) {
+        if (system_notebook_.get_n_pages() >= 6) {
             system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(0), tr("Generaties", "Generations"));
             system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(1), "Rebuild");
-            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(2), tr("Configuratie", "Configuration"));
-            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(3), tr("Kanalen", "Channels"));
-            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(4), tr("Firewall", "Firewall"));
-        }
-        if (system_notebook_.get_n_pages() >= 6) {
-            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(5), tr("Statistieken", "Statistics"));
+            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(2), tr("Opschonen", "Cleanup"));
+            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(3), tr("Configuratie", "Configuration"));
+            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(4), tr("Kanalen", "Channels"));
+            system_notebook_.set_tab_label_text(*system_notebook_.get_nth_page(5), tr("Firewall", "Firewall"));
         }
         if (stats_title_label_) {
             stats_title_label_->set_markup(tr("<span size='15000' weight='bold'>Systeemstatistieken</span>", "<span size='15000' weight='bold'>System statistics</span>"));
@@ -2321,9 +2367,10 @@ R"NIX({
         generation_delete_button_.set_label(tr("Geselecteerde generatie verwijderen", "Delete selected generation"));
         if (generations_note_label_) generations_note_label_->set_text(tr("Selecteer een generatie in de lijst en kies daarna 'switch' (nu activeren) of 'boot' (bij volgende herstart).", "Select a generation in the list, then choose 'switch' (activate now) or 'boot' (activate on next reboot)."));
         if (auto* c0 = gen_tree_.get_column(0)) c0->set_title(tr("Generatie", "Generation"));
-        if (auto* c1 = gen_tree_.get_column(1)) c1->set_title(tr("Datum", "Date"));
-        if (auto* c2 = gen_tree_.get_column(2)) c2->set_title(tr("Tijd", "Time"));
-        if (auto* c3 = gen_tree_.get_column(3)) c3->set_title(tr("Status", "Status"));
+        if (auto* c1 = gen_tree_.get_column(1)) c1->set_title(tr("Bouwdatum", "Build date"));
+        if (auto* c2 = gen_tree_.get_column(2)) c2->set_title(tr("Huidige", "Current version"));
+        if (auto* c3 = gen_tree_.get_column(3)) c3->set_title(tr("Kernelversie", "Kernel version"));
+        if (auto* c4 = gen_tree_.get_column(4)) c4->set_title(tr("Status", "Status"));
         refresh_generation_status_labels();
 
         // Rebuild
@@ -2431,7 +2478,7 @@ R"NIX({
             "Tip: 'nix-collect-garbage -d' also removes old generations (except those still referenced). If sudo is needed, Nixonator will ask for your password in a GUI window."));
 
         // Info
-        if (info_version_label_) info_version_label_->set_markup(tr("<span size='18000'>Versie 2.0</span>", "<span size='18000'>Version 2.0</span>"));
+        if (info_version_label_) info_version_label_->set_markup(tr("<span size='18000'>Versie 0.5</span>", "<span size='18000'>Version 0.5</span>"));
         if (info_author_label_) info_author_label_->set_markup(tr("<span size='16000'>Gemaakt door Nix-Coder.</span>", "<span size='16000'>Made by Nix-Coder.</span>"));
         if (info_year_label_) info_year_label_->set_markup(tr("<span size='15000'>Copyright (c) 2026 - 2027</span>", "<span size='15000'>Copyright (c) 2026 - 2027</span>"));
         if (info_email_label_) info_email_label_->set_markup("<span size='14000'>pinguin_force@hotmail.com</span>");
@@ -2568,7 +2615,6 @@ R"NIX({
         auto* lang_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
         lang_box->pack_start(*lang_row, Gtk::PACK_SHRINK);
 
-        rebuild_language_list();
         language_store_ = Gtk::ListStore::create(language_columns_);
         language_tree_.set_model(language_store_);
         language_tree_.append_column("Taal", language_columns_.name);
@@ -2613,7 +2659,7 @@ R"NIX({
         box->pack_start(*title, Gtk::PACK_SHRINK);
 
         info_version_label_ = Gtk::manage(new Gtk::Label());
-        info_version_label_->set_markup("<span size='18000'>Versie 2.0</span>");
+        info_version_label_->set_markup("<span size='18000'>Versie 0.5</span>");
         info_version_label_->set_xalign(0.5f);
         info_version_label_->set_justify(Gtk::JUSTIFY_CENTER);
         box->pack_start(*info_version_label_, Gtk::PACK_SHRINK);
@@ -2820,13 +2866,6 @@ R"NIX({
         buf->insert(buf->end(), text);
         auto mark = buf->create_mark(buf->end(), false);
         active_output_view().scroll_to(mark);
-    }
-
-    void clear_output() {
-        if (output_buffer_) output_buffer_->set_text("");
-        if (cleanup_output_buffer_) cleanup_output_buffer_->set_text("");
-        if (channels_output_buffer_) channels_output_buffer_->set_text("");
-        if (firewall_output_buffer_) firewall_output_buffer_->set_text("");
     }
 
     void clear_active_output() {
@@ -3060,7 +3099,7 @@ R"NIX({
     }
 
     static std::string normalize_firewall_icmp_type(std::string type) {
-        type = to_lower_copy(trim(type));
+        type = to_lower(trim(type));
         if (type.empty()) return "";
         for (const auto& t : supported_firewall_icmp_types()) {
             if (type == t.name) return type;
@@ -3108,12 +3147,6 @@ R"NIX({
         if (icmp_type.empty()) return false;
         if (ip.empty() && dst_ip.empty()) return false;
         return !firewall_icmp_type_supported(icmp_type, firewall_ip_family_is_ipv6(ip, dst_ip));
-    }
-
-    static bool firewall_rule_is_advanced(const std::string& proto, const std::string& ip,
-                                          const std::string& dst_ip, bool stateful,
-                                          const std::string& icmp_type) {
-        return proto == "icmp" || !ip.empty() || !dst_ip.empty() || stateful || !icmp_type.empty();
     }
 
     static std::string firewall_ctstate_for_command(const std::string& ctstate) {
@@ -3451,11 +3484,6 @@ R"NIX({
         }
     }
 
-    void set_firewall_ctstates_from_string(const std::string& s) {
-        firewall_selected_ctstates_ = parse_firewall_ctstates(s);
-        refresh_firewall_ctstate_selected_label();
-    }
-
     std::string selected_firewall_ctstate_string() const {
         return join_firewall_ctstates(firewall_selected_ctstates_);
     }
@@ -3490,15 +3518,6 @@ R"NIX({
 
     std::string selected_firewall_icmp_type() const {
         return normalize_firewall_icmp_type(firewall_icmp_type_combo_.get_active_id());
-    }
-
-    void set_firewall_icmp_type_from_string(const std::string& type) {
-        const std::string norm = normalize_firewall_icmp_type(type);
-        if (norm.empty()) {
-            firewall_icmp_type_combo_.set_active(0);
-        } else {
-            firewall_icmp_type_combo_.set_active_id(norm);
-        }
     }
 
     void rebuild_firewall_icmp_type_combo() {
@@ -3580,7 +3599,7 @@ R"NIX({
                 label += " ctstate=" + (r.ctstate.empty() ? std::string("NEW,ESTABLISHED,RELATED") : r.ctstate);
             }
             script += "if ( " + one + " ); then applied=$((applied+1)); "
-                      "else echo \"nixonator: failed to apply rule: " + label + "\" >&2; failed=$((failed+1)); fi; ";
+                      "else echo " + shell_quote("nixonator: failed to apply rule: " + label) + " >&2; failed=$((failed+1)); fi; ";
         }
         script += "echo \"nixonator: applied $applied saved rule(s), $failed failed\"; ";
         script += "[ \"$failed\" -eq 0 ]";
@@ -3616,6 +3635,7 @@ R"NIX({
         pending_firewall_icmp_type_.clear();
         active_task_ = ActiveTask::Firewall;
         start_command(cmd, tr("Opgeslagen firewallregels opnieuw toepassen", "Reapply saved firewall rules"), ActiveTask::Firewall, false, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void on_firewall_action(const std::string& action) {
@@ -3720,6 +3740,7 @@ R"NIX({
         pending_firewall_icmp_type_ = icmp_type;
         active_task_ = ActiveTask::Firewall;
         start_command(cmd, task_name, ActiveTask::Firewall, false, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void show_error(const Glib::ustring& title, const Glib::ustring& message) {
@@ -3747,8 +3768,6 @@ R"NIX({
     bool sudo_needs_password() const {
         return sudo_password_needed();
     }
-
-    std::string sudo_program() const { return get_sudo_program(); }
 
     void refresh_channels() {
         if (!channels_store_) return;
@@ -3901,14 +3920,14 @@ R"NIX({
         else if (code == "tr") ss << (count == 1 ? "nesil" : "nesil");
         else ss << (count == 1 ? "generation" : "generations");
         if (current >= 0) {
-            if (code == "nl") ss << " (actief: " << current << ")";
-            else if (code == "en") ss << " (active: " << current << ")";
-            else if (code == "de") ss << " (aktiv: " << current << ")";
-            else if (code == "es") ss << " (activa: " << current << ")";
-            else if (code == "it") ss << " (attiva: " << current << ")";
-            else if (code == "fr") ss << " (active : " << current << ")";
-            else if (code == "tr") ss << " (etkin: " << current << ")";
-            else ss << " (active: " << current << ")";
+            if (code == "nl") ss << " (Huidige Actief: " << current << ")";
+            else if (code == "en") ss << " (Current Active: " << current << ")";
+            else if (code == "de") ss << " (Aktuelle Aktiv: " << current << ")";
+            else if (code == "es") ss << " (Activa Actual: " << current << ")";
+            else if (code == "it") ss << " (Attiva Attuale: " << current << ")";
+            else if (code == "fr") ss << " (Actif Actuel : " << current << ")";
+            else if (code == "tr") ss << " (Şu An Etkin: " << current << ")";
+            else ss << " (Current Active: " << current << ")";
         }
         gen_count_label_.set_text(ss.str());
     }
@@ -4016,8 +4035,9 @@ R"NIX({
     }
 
     void schedule_statistics_refresh() {
-        if (stats_refresh_scheduled_) return;
-        stats_refresh_scheduled_ = true;
+        if (stats_shutting_down_.load()) return;
+        if (stats_refresh_running_.load()) return;
+        stats_refresh_running_.store(true);
         stats_loaded_ = false;
 
         const std::string measuring = tr("Bezig met meten...", "Measuring...");
@@ -4029,86 +4049,155 @@ R"NIX({
         if (stats_updated_label_) stats_updated_label_->set_text("...");
         if (stats_nix_chart_) stats_nix_chart_->set_fraction(0.0);
         if (stats_generation_chart_) stats_generation_chart_->set_count(0);
-        if (stats_memory_chart_) stats_memory_chart_->set_fraction(0.0);
+        if (stats_memory_chart_) {
+            stats_memory_chart_->set_fraction(0.0);
+            stats_memory_chart_->set_show_percent(false);
+        }
         if (stats_cpu_chart_) stats_cpu_chart_->set_fraction(0.0);
         if (stats_disk_chart_) stats_disk_chart_->set_fraction(0.0);
+        if (stats_disk_chart_) stats_disk_chart_->set_show_percent(false);
 
-        // Laat de "bezig"-tekst eerst tekenen voordat du -sh /nix (en de CPU-meting) draait.
-        stats_refresh_conn_.disconnect();
-        stats_refresh_conn_ = Glib::signal_idle().connect([this]() {
-            stats_refresh_scheduled_ = false;
-            refresh_statistics();
-            return false;
+        // Zware metingen (du -sh /nix, CPU-sample, generatie-opsomming) draaien op een
+        // achtergrondthread zodat de GTK-UI niet blokkeert.
+        if (stats_thread_.joinable()) stats_thread_.join();
+        stats_thread_ = std::thread([this]() {
+            StatisticsSnapshot snap;
+
+            // Snelle generatie-telling (geen kernel-detectie / extra nixos-rebuild calls).
+            size_t generation_count = 0;
+            {
+                std::error_code ec;
+                for (const auto& e : std::filesystem::directory_iterator("/nix/var/nix/profiles", ec)) {
+                    if (ec) break;
+                    const std::string name = e.path().filename().string();
+                    // match system-<N>-link
+                    if (name.rfind("system-", 0) == 0 && name.size() > 12 && name.rfind("-link") == name.size() - 5) {
+                        const std::string mid = name.substr(7, name.size() - 12);
+                        bool numeric = !mid.empty();
+                        for (char c : mid) { if (c < '0' || c > '9') { numeric = false; break; } }
+                        if (numeric) ++generation_count;
+                    }
+                }
+            }
+            // Fallback als profielmap niet leesbaar is.
+            if (generation_count == 0) {
+                std::string gen_error;
+                const auto generations = load_generations(gen_error);
+                generation_count = generations.size();
+            }
+            snap.generation_count = generation_count;
+
+            snap.nix_size = du_size_value(du_sh_nix_output());
+            if (!snap.nix_size.empty()) {
+                double nix_total = 0.0, unused = 0.0;
+                if (read_statvfs_total_used("/nix", nix_total, unused) && nix_total > 0.0) {
+                    const double used_bytes = human_size_to_bytes(snap.nix_size);
+                    snap.nix_fraction = clamp_fraction(used_bytes / nix_total);
+                }
+            }
+
+            snap.memory_ok = read_memory_usage_kib(snap.mem_used_kib, snap.mem_total_kib);
+            snap.cpu_percent = cpu_usage_percent();
+
+            snap.disk_ok = read_statvfs_total_used("/", snap.disk_total, snap.disk_used);
+
+            {
+                std::time_t tt = std::time(nullptr);
+                std::tm tm{};
+#if defined(_WIN32)
+                localtime_s(&tm, &tt);
+#else
+                localtime_r(&tt, &tm);
+#endif
+                char dbuf[32] = {0};
+                char tbuf[32] = {0};
+                std::strftime(dbuf, sizeof(dbuf), "%d-%m-%Y", &tm);
+                std::strftime(tbuf, sizeof(tbuf), "%H:%M:%S", &tm);
+                snap.updated_date = dbuf;
+                snap.updated_time = tbuf;
+            }
+            snap.ok = true;
+
+            {
+                std::lock_guard<std::mutex> lock(stats_mutex_);
+                stats_snapshot_ = std::move(snap);
+            }
+            if (!stats_shutting_down_.load()) {
+                stats_dispatcher_.emit();
+            } else {
+                stats_refresh_running_.store(false);
+            }
         });
     }
 
-    void refresh_statistics() {
-        std::string gen_error;
-        const auto generations = load_generations(gen_error);
-        const size_t generation_count = generations.size();
-        stats_generation_count_label_->set_text(std::to_string(generation_count));
-        if (stats_generation_chart_) stats_generation_chart_->set_count(static_cast<int>(std::min<size_t>(generation_count, INT_MAX)));
+    void apply_statistics_snapshot() {
+        StatisticsSnapshot snap;
+        {
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            snap = stats_snapshot_;
+        }
+        stats_refresh_running_.store(false);
+        if (!snap.ok) return;
 
-        const std::string nix_size = du_size_value(du_sh_nix_output());
-        if (nix_size.empty()) {
+        stats_generation_count_label_->set_text(std::to_string(snap.generation_count));
+        if (stats_generation_chart_) stats_generation_chart_->set_count(static_cast<int>(std::min<size_t>(snap.generation_count, INT_MAX)));
+
+        if (snap.nix_size.empty()) {
             stats_nix_space_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
             if (stats_nix_chart_) stats_nix_chart_->set_fraction(0.0);
         } else {
             std::ostringstream os;
-            os << nix_size << " (" << tr("Generaties", "Generations") << " " << generation_count << ")";
+            os << snap.nix_size << " (" << tr("Generaties", "Generations") << " " << snap.generation_count << ")";
             stats_nix_space_label_->set_text(os.str());
-
-            double nix_total = 0.0, unused = 0.0;
-            if (read_statvfs_total_used("/nix", nix_total, unused) && nix_total > 0.0) {
-                const double used_bytes = human_size_to_bytes(nix_size);
-                if (stats_nix_chart_) stats_nix_chart_->set_fraction(clamp_fraction(used_bytes / nix_total));
-            } else if (stats_nix_chart_) {
-                stats_nix_chart_->set_fraction(0.0);
-            }
+            if (stats_nix_chart_) stats_nix_chart_->set_fraction(snap.nix_size.empty() ? 0.0 : snap.nix_fraction);
         }
 
-        unsigned long long used_kib = 0, total_kib = 0;
-        if (read_memory_usage_kib(used_kib, total_kib)) {
+        if (snap.memory_ok) {
             std::ostringstream os;
-            os << human_bytes(static_cast<double>(used_kib) * 1024.0)
-               << tr(" van ", " of ") << human_bytes(static_cast<double>(total_kib) * 1024.0);
+            os << human_bytes(static_cast<double>(snap.mem_used_kib) * 1024.0)
+               << tr(" van ", " of ") << human_bytes(static_cast<double>(snap.mem_total_kib) * 1024.0);
             stats_memory_label_->set_text(os.str());
             if (stats_memory_chart_) {
-                stats_memory_chart_->set_fraction(total_kib ? clamp_fraction(static_cast<double>(used_kib) / static_cast<double>(total_kib)) : 0.0);
+                stats_memory_chart_->set_fraction(snap.mem_total_kib ? clamp_fraction(static_cast<double>(snap.mem_used_kib) / static_cast<double>(snap.mem_total_kib)) : 0.0);
+                stats_memory_chart_->set_show_percent(snap.mem_total_kib > 0);
             }
         } else {
             stats_memory_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
-            if (stats_memory_chart_) stats_memory_chart_->set_fraction(0.0);
+            if (stats_memory_chart_) {
+                stats_memory_chart_->set_fraction(0.0);
+                stats_memory_chart_->set_show_percent(false);
+            }
         }
 
-        const double cpu = cpu_usage_percent();
-        if (cpu >= 0.0) {
+        if (snap.cpu_percent >= 0.0) {
             std::ostringstream os;
-            os << std::fixed << std::setprecision(1) << cpu << " %";
+            os << std::fixed << std::setprecision(1) << snap.cpu_percent << " %";
             stats_cpu_label_->set_text(os.str());
-            if (stats_cpu_chart_) stats_cpu_chart_->set_fraction(clamp_fraction(cpu / 100.0));
+            if (stats_cpu_chart_) stats_cpu_chart_->set_fraction(clamp_fraction(snap.cpu_percent / 100.0));
         } else {
             stats_cpu_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
             if (stats_cpu_chart_) stats_cpu_chart_->set_fraction(0.0);
         }
 
-        double disk_total = 0.0, disk_used = 0.0;
-        if (read_statvfs_total_used("/", disk_total, disk_used)) {
+        if (snap.disk_ok) {
             std::ostringstream os;
-            os << tr("totaal ", "total ") << human_bytes(disk_total)
-               << tr(", in gebruik ", ", used ") << human_bytes(disk_used);
+            os << tr("totaal ", "total ") << human_bytes(snap.disk_total)
+               << tr(", in gebruik ", ", used ") << human_bytes(snap.disk_used);
             stats_disk_label_->set_text(os.str());
-            if (stats_disk_chart_) stats_disk_chart_->set_fraction(disk_total > 0.0 ? clamp_fraction(disk_used / disk_total) : 0.0);
+            if (stats_disk_chart_) {
+                stats_disk_chart_->set_fraction(snap.disk_total > 0.0 ? clamp_fraction(snap.disk_used / snap.disk_total) : 0.0);
+                stats_disk_chart_->set_show_percent(snap.disk_total > 0.0);
+            }
         } else {
             stats_disk_label_->set_text(tr("Niet beschikbaar", "Unavailable"));
-            if (stats_disk_chart_) stats_disk_chart_->set_fraction(0.0);
+            if (stats_disk_chart_) {
+                stats_disk_chart_->set_fraction(0.0);
+                stats_disk_chart_->set_show_percent(false);
+            }
         }
 
-        const auto now_dt = Glib::DateTime::create_now_local();
-        const Glib::ustring date_text = now_dt.format("%d-%m-%Y");
-        const Glib::ustring time_text = now_dt.format("%H:%M:%S");
-        stats_updated_label_->set_text(Glib::ustring(date_text) + " (" + time_text + ")");
-        if (stats_updated_chart_) stats_updated_chart_->set_time_text(time_text);
+        stats_updated_label_->set_text(Glib::ustring(snap.updated_date) + " (" + Glib::ustring(snap.updated_time) + ")");
+        if (stats_updated_chart_) stats_updated_chart_->set_time_text(snap.updated_time);
         stats_loaded_ = true;
     }
 
@@ -4130,9 +4219,10 @@ R"NIX({
         for (const auto& g : generations) {
             auto row = *gen_store_->append();
             row[gen_columns_.number] = g.number;
-            row[gen_columns_.date] = g.date;
-            row[gen_columns_.time] = g.time;
-            row[gen_columns_.status] = g.current ? tr("Actief", "Active") : tr("Opgeslagen", "Stored");
+            row[gen_columns_.date] = g.date; // Bouwdatum (nix-env)
+            row[gen_columns_.current_version] = g.current_version; // "Huidige": versienummer + hash
+            row[gen_columns_.kernel] = g.kernel;
+            // Status wordt ingesteld door refresh_generation_status_labels() (weight is leidend).
             row[gen_columns_.weight] = g.current ? 700 : 400;
         }
 
@@ -4159,25 +4249,14 @@ R"NIX({
         return cmd;
     }
 
-    std::vector<std::string> wrap_with_sudo(const std::vector<std::string>& cmd, bool use_password_stdin, bool non_interactive) const {
-        return wrap_sudo_cmd(cmd, use_password_stdin, non_interactive);
-    }
-
     void update_rebuild_command_preview() {
         auto cmd = build_rebuild_command();
         // Standaard preview: wachtwoord via GUI (sudo -S)
-        cmd_preview_.set_text(join_command(wrap_with_sudo(cmd, true, false)));
-    }
-
-    void update_command_preview() { update_rebuild_command_preview(); }
-
-    static std::string to_lower_copy(std::string s) {
-        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return s;
+        cmd_preview_.set_text(join_command(wrap_sudo_cmd(cmd, true, false)));
     }
 
     static std::string normalize_firewall_proto(std::string proto) {
-        proto = to_lower_copy(trim(proto));
+        proto = to_lower(trim(proto));
         if (proto != "tcp" && proto != "udp" && proto != "icmp") return "";
         return proto;
     }
@@ -4198,12 +4277,52 @@ R"NIX({
     static std::string normalize_firewall_ip(std::string ip) {
         ip = trim(ip);
         if (ip.empty()) return "";
-        // Basic permissive validation (IPv4/IPv6/CIDR/hostname-ish token without spaces).
+        // Strikte validatie: alleen IPv4/IPv6-adres of CIDR. Voorkomt argument-injectie (bv. leidende '-').
+        if (ip.front() == '-') return "";
         for (unsigned char c : ip) {
-            const bool ok = std::isalnum(c) || c=='.' || c==':' || c=='/' || c=='-' || c=='_';
+            const bool ok = std::isalnum(c) || c == '.' || c == ':' || c == '/';
             if (!ok) return "";
         }
-        return ip;
+
+        std::string addr = ip;
+        std::string prefix;
+        const auto slash = ip.find('/');
+        if (slash != std::string::npos) {
+            if (ip.find('/', slash + 1) != std::string::npos) return "";
+            addr = ip.substr(0, slash);
+            prefix = ip.substr(slash + 1);
+            if (addr.empty() || prefix.empty()) return "";
+            for (unsigned char c : prefix) {
+                if (c < '0' || c > '9') return "";
+            }
+            if (prefix.size() > 3) return "";
+        }
+        if (addr.empty()) return "";
+
+        unsigned char buf[sizeof(struct in6_addr)] = {};
+        if (::inet_pton(AF_INET, addr.c_str(), buf) == 1) {
+            if (!prefix.empty()) {
+                try {
+                    const int p = std::stoi(prefix);
+                    if (p < 0 || p > 32) return "";
+                } catch (...) {
+                    return "";
+                }
+            }
+            return ip;
+        }
+        if (::inet_pton(AF_INET6, addr.c_str(), buf) == 1) {
+            if (!prefix.empty()) {
+                try {
+                    const int p = std::stoi(prefix);
+                    if (p < 0 || p > 128) return "";
+                } catch (...) {
+                    return "";
+                }
+            }
+            return ip;
+        }
+        return "";
     }
 
     static std::string normalize_firewall_ctstate(std::string s) {
@@ -4326,17 +4445,18 @@ R"NIX({
                 std::string cur;
                 std::stringstream ts(token);
                 while (std::getline(ts, cur, '|')) parts.push_back(cur);
+                bool stateful = false;
+                if (parts.size() > 3) {
+                    const std::string flag = to_lower(trim(parts[3]));
+                    stateful = (flag == "1" || flag == "true" || flag == "yes");
+                }
                 if (parts.size() >= 7) {
-                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
                     add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, deserialize_firewall_ctstate(parts[4]), parts[5], parts[6]);
                 } else if (parts.size() == 6) {
-                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
                     add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, deserialize_firewall_ctstate(parts[4]), parts[5]);
                 } else if (parts.size() == 5) {
-                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
                     add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, deserialize_firewall_ctstate(parts[4]));
                 } else if (parts.size() == 4) {
-                    const bool stateful = (trim(parts[3]) == "1" || to_lower_copy(trim(parts[3])) == "true" || to_lower_copy(trim(parts[3])) == "yes");
                     add_firewall_user_rule(parts[0], parts[1], parts[2], stateful, "");
                 } else if (parts.size() == 3) {
                     add_firewall_user_rule(parts[0], parts[1], parts[2], false, "");
@@ -4444,11 +4564,12 @@ R"NIX({
 
         // Verwijder specifieke generatie uit het systeemprofiel.
         std::vector<std::string> base_cmd = {nix_env, "--delete-generations", std::to_string(generation), "-p", "/nix/var/nix/profiles/system"};
-        std::vector<std::string> full_cmd = wrap_with_sudo(base_cmd, needs_pw, !needs_pw);
+        std::vector<std::string> full_cmd = wrap_sudo_cmd(base_cmd, needs_pw, !needs_pw);
 
         main_notebook_.set_current_page(0);
         system_notebook_.set_current_page(1); // toon uitvoer op Rebuild-tab
         start_command(full_cmd, tr("Generatie verwijderen (", "Delete generation (") + std::to_string(generation) + ")", ActiveTask::Rebuild, true, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void on_activate_selected_generation(const std::string& action) {
@@ -4487,7 +4608,7 @@ R"NIX({
         }
 
         std::vector<std::string> base_cmd = {"/bin/sh", "-c", inner_cmd};
-        std::vector<std::string> full_cmd = wrap_with_sudo(base_cmd, needs_pw, !needs_pw);
+        std::vector<std::string> full_cmd = wrap_sudo_cmd(base_cmd, needs_pw, !needs_pw);
 
         std::ostringstream confirm_msg;
         confirm_msg << tr("Generatie: ", "Generation: ") << generation << "\n"
@@ -4504,6 +4625,7 @@ R"NIX({
         system_notebook_.set_current_page(1);
         prompt_reboot_after_boot_ = (action == "boot");
         start_command(full_cmd, tr("Generatie ", "Generation ") + std::to_string(generation) + " (" + action + ")", ActiveTask::Rebuild, true, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void start_cleanup_gc_d_after_reset() {
@@ -4529,8 +4651,10 @@ R"NIX({
         std::vector<std::string> base = {"nix-collect-garbage", "-d"};
         std::vector<std::string> full_cmd = wrap_sudo_cmd(base, needs_pw, !needs_pw);
 
-        main_notebook_.set_current_page(1);
+        main_notebook_.set_current_page(0);
+        system_notebook_.set_current_page(2); // toon uitvoer op Opschonen-tab
         start_command(full_cmd, tr("Garbage collection (-d)", "Garbage collection (-d)"), ActiveTask::Cleanup, true, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void on_build_reset_clicked() {
@@ -4571,13 +4695,14 @@ R"NIX({
 
         const std::string inner_cmd = "set -e; rm -fr /nix/var/nix/profiles/system*; " + shell_quote(nixos_rebuild) + " switch";
         std::vector<std::string> base_cmd = {"/bin/sh", "-c", inner_cmd};
-        std::vector<std::string> full_cmd = wrap_with_sudo(base_cmd, needs_pw, !needs_pw);
+        std::vector<std::string> full_cmd = wrap_sudo_cmd(base_cmd, needs_pw, !needs_pw);
 
         main_notebook_.set_current_page(0);
         system_notebook_.set_current_page(1);
         prompt_cleanup_after_build_reset_ = true;
         prompt_reboot_after_boot_ = false;
         start_command(full_cmd, tr("NixOS build-teller resetten", "Reset NixOS build counter"), ActiveTask::Rebuild, true, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void on_rebuild_clicked() {
@@ -4612,7 +4737,7 @@ R"NIX({
             }
         }
 
-        std::vector<std::string> full_cmd = wrap_with_sudo(base_cmd, needs_pw, !needs_pw);
+        std::vector<std::string> full_cmd = wrap_sudo_cmd(base_cmd, needs_pw, !needs_pw);
 
         std::ostringstream confirm_msg;
         confirm_msg << tr("Actie: ", "Action: ") << action << "\n"
@@ -4625,6 +4750,7 @@ R"NIX({
 
         prompt_reboot_after_boot_ = (action == "boot");
         start_command(full_cmd, tr("Rebuild (", "Rebuild (") + action + ")", ActiveTask::Rebuild, true, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void start_command(const std::vector<std::string>& cmd, const std::string& task_name, ActiveTask task, bool refresh_after, bool provide_sudo_password = false, const std::string& sudo_password = "") {
@@ -4694,6 +4820,7 @@ R"NIX({
                     data += written;
                     remaining -= written;
                 }
+                secure_clear_string(pw);
             }
             ::close(std_in_fd);
             std_in_fd = -1;
@@ -4864,8 +4991,9 @@ R"NIX({
                     std::vector<std::string> base = {"/run/current-system/sw/bin/systemctl", "reboot"};
                     const std::string systemctl = find_program("systemctl");
                     if (!systemctl.empty()) base = {systemctl, "reboot"};
-                    auto cmd = wrap_with_sudo(base, needs_pw, !needs_pw);
+                    auto cmd = wrap_sudo_cmd(base, needs_pw, !needs_pw);
                     start_command(cmd, tr("Systeem opnieuw opstarten", "Reboot system"), ActiveTask::Rebuild, false, needs_pw, sudo_password);
+                    secure_clear_string(sudo_password);
                     return;
                 }
                 show_info(tr("Voltooid", "Completed"),
@@ -4948,10 +5076,15 @@ R"NIX({
         if (io_err_connection_.connected()) {
             io_err_connection_.disconnect();
         }
+        if (child_watch_connection_.connected()) {
+            child_watch_connection_.disconnect();
+        }
         if (child_channel_) {
+            try { child_channel_->close(); } catch (...) {}
             try { child_channel_.reset(); } catch (...) {}
         }
         if (child_err_channel_) {
+            try { child_err_channel_->close(); } catch (...) {}
             try { child_err_channel_.reset(); } catch (...) {}
         }
     }
@@ -4990,13 +5123,9 @@ R"NIX({
         }
 
         if (cleanup_use_sudo_.get_active()) {
-            return wrap_with_sudo(cmd, use_sudo_password_stdin, sudo_non_interactive);
+            return wrap_sudo_cmd(cmd, use_sudo_password_stdin, sudo_non_interactive);
         }
         return cmd;
-    }
-
-    std::vector<std::string> build_cleanup_command() const {
-        return build_cleanup_command(false, false);
     }
 
     void update_cleanup_command_preview() {
@@ -5047,6 +5176,7 @@ R"NIX({
         // Show output in cleanup tab context
         active_task_ = ActiveTask::Cleanup;
         start_command(cmd, task_name, ActiveTask::Cleanup, true, needs_pw, sudo_password);
+        secure_clear_string(sudo_password);
     }
 
     void set_controls_running(bool running) {
