@@ -35,3 +35,9 @@ it up with chmod 0700 if you like but it is a NixOS thing that needs to be there
 
 Copy the executable ./nixonator/build/nixonator to a directory on your system for
 example ~/.local/bin/ run it from there or add it to your start menu.
+
+KNOWN ISSUE:
+
+In Some cases the executable loses it's links to requiered libraries, if this happens compile
+the binary again with the ./nixonator/builder.sh command. Keeping the source code around for
+this reason might be a good idea. :-)
